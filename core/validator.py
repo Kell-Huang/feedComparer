@@ -32,7 +32,7 @@ from .normalizer import SKUNormalizer
 from .progress import PHASE_VALIDATE, ProgressUpdate
 from .reader import SUPPORTED_EXTENSIONS, FileReader
 from .sku_detector import SKUColumnDetector
-from .stats import ColumnMatchStats
+from .stats import ColumnMatchStats, truncate2
 
 
 class FastBatchValidator:
@@ -346,6 +346,42 @@ class FastBatchValidator:
 
         return valid_cols
 
+    def _missing_columns(self, df1, df2, sku_col1, sku_col2):
+        """Columns present on one side only, as a structure-difference report.
+
+        Returns ``{"only_in_file1": [...], "only_in_file2": [...]}`` with both
+        lists sorted for reproducible output.
+
+        Excluded from the report:
+          - The SKU columns themselves. When the two sides name their SKU
+            column differently (``sku`` vs ``id``) the unmatched name must not
+            be reported as a structural difference — it is the join key, not a
+            compared column.
+          - The internal ``_sku_norm`` key.
+          - Columns matching ``exclude_keywords``. An excluded column is one
+            the user has declared irrelevant, so its absence on one side is
+            not a difference worth surfacing.
+
+        Matching is case-sensitive, consistent with ``_select_compare_columns``
+        and the diff engine's column matching.
+        """
+        sku_skip = {sku_col1, sku_col2, "_sku_norm"}
+
+        def _candidate(names):
+            return {
+                c
+                for c in names
+                if c not in sku_skip
+                and not any(kw.lower() in c.lower() for kw in self.exclude_keywords)
+            }
+
+        set1 = _candidate(df1.columns)
+        set2 = _candidate(df2.columns)
+        return {
+            "only_in_file1": sorted(set1 - set2),
+            "only_in_file2": sorted(set2 - set1),
+        }
+
     def _diff_path(self, filename: str) -> Path:
         safe_name = re.sub(r"[^\w\-]", "_", filename)[:60]
         digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:8]
@@ -423,6 +459,8 @@ class FastBatchValidator:
                     filename=filename,
                 )
 
+            missing_columns = self._missing_columns(df1, df2, sku_col1, sku_col2)
+
             diff_csv = self._diff_path(filename) if self.export_diff else None
             column_stats = ColumnMatchStats.calculate(
                 df1_common,
@@ -438,6 +476,14 @@ class FastBatchValidator:
                 sum(s["match_rate"] for s in column_stats.values()) / len(column_stats)
                 if column_stats
                 else 0
+            )
+            valid_rates = [
+                s["valid_match_rate"]
+                for s in column_stats.values()
+                if s.get("valid_match_rate") is not None
+            ]
+            avg_valid_match_rate = (
+                sum(valid_rates) / len(valid_rates) if valid_rates else None
             )
 
             # Look the raw spellings up now, while the frames still exist,
@@ -463,13 +509,19 @@ class FastBatchValidator:
                     "only_in_file1": len(only_1),
                     "only_in_file2": len(only_2),
                     "total_differences": total_diffs,
-                    "avg_match_rate": round(avg_match_rate, 1),
+                    "avg_match_rate": truncate2(avg_match_rate),
+                    "avg_valid_match_rate": (
+                        truncate2(avg_valid_match_rate)
+                        if avg_valid_match_rate is not None
+                        else None
+                    ),
                     "columns_compared": len(valid_cols),
                 },
                 "column_stats": column_stats,
                 "diff_csv_path": str(diff_csv) if diff_csv else "",
                 "missing_in_file1": missing_in_file1,
                 "missing_in_file2": missing_in_file2,
+                "missing_columns": missing_columns,
             }
         except Exception as e:
             self.logger.error(f"❌ ERROR: {str(e)}", filename=filename)
@@ -523,6 +575,7 @@ class FastBatchValidator:
                 "total_diffs": 0,
                 "total_missing": 0,
                 "avg_match_rate": 0,
+                "avg_valid_match_rate": None,
             },
             "overall_column_stats": {},
             "debug_logs": [],
@@ -590,7 +643,17 @@ class FastBatchValidator:
                 s["match_rate"] for s in all_results["overall_column_stats"].values()
             ]
             all_results["overall"]["avg_match_rate"] = (
-                round(sum(rates) / len(rates), 1) if rates else 0
+                truncate2(sum(rates) / len(rates)) if rates else 0
+            )
+            valid_rates = [
+                s["valid_match_rate"]
+                for s in all_results["overall_column_stats"].values()
+                if s.get("valid_match_rate") is not None
+            ]
+            all_results["overall"]["avg_valid_match_rate"] = (
+                truncate2(sum(valid_rates) / len(valid_rates))
+                if valid_rates
+                else None
             )
         all_results["debug_logs"] = self.logger.get_logs()
         all_results["log_summary"] = self.logger.get_summary()

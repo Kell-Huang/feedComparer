@@ -662,6 +662,7 @@ class MainWindow(QMainWindow):
             ),
             "download_failed": overall.get("download_failed", 0),
             "match_rate": overall.get("avg_match_rate", 0),
+            "valid_match_rate": overall.get("avg_valid_match_rate"),
             "diffs": overall.get("total_diffs", 0),
             "report_path": report_path,
         }
@@ -798,6 +799,7 @@ class MainWindow(QMainWindow):
                         "Column": col,
                         "Status": s.get("status", ""),
                         "Match_Rate_%": s.get("match_rate", 0),
+                        "Valid_Match_Rate_%": s.get("valid_match_rate", ""),
                         "Matches": s.get("exact_matches", 0),
                         "Mismatches": s.get("mismatches", 0),
                         "Total": s.get("total_compared", 0),
@@ -814,6 +816,7 @@ class MainWindow(QMainWindow):
                         "Column",
                         "Status",
                         "Match_Rate_%",
+                        "Valid_Match_Rate_%",
                         "Matches",
                         "Mismatches",
                         "Total",
@@ -833,15 +836,30 @@ class MainWindow(QMainWindow):
                             "File": display_name,
                             "Pair_ID": r.get("pair_id", ""),
                             "Status": r.get("status", ""),
-                            "SKU_Col_F1": r.get("sku_col1", ""),
-                            "SKU_Col_F2": r.get("sku_col2", ""),
-                            "Rows_F1": summary.get("rows_file1", ""),
-                            "Rows_F2": summary.get("rows_file2", ""),
+                            "SKU_Col_Baseline": r.get("sku_col1", ""),
+                            "SKU_Col_Comparison": r.get("sku_col2", ""),
+                            "Baseline_Rows": summary.get("rows_file1", ""),
+                            "Comparison_Rows": summary.get("rows_file2", ""),
                             "Common_SKUs": summary.get("common_skus", ""),
-                            "Only_In_F1": summary.get("only_in_file1", ""),
-                            "Only_In_F2": summary.get("only_in_file2", ""),
+                            "Only_In_Baseline": summary.get("only_in_file1", ""),
+                            "Only_In_Comparison": summary.get("only_in_file2", ""),
                             "Total_Differences": summary.get("total_differences", ""),
                             "Avg_Match_Rate": summary.get("avg_match_rate", ""),
+                            "Avg_Valid_Match_Rate": summary.get(
+                                "avg_valid_match_rate", ""
+                            ),
+                            "Columns_Only_Baseline": "; ".join(
+                                (r.get("missing_columns") or {}).get(
+                                    "only_in_file1", []
+                                )
+                                or []
+                            ),
+                            "Columns_Only_Comparison": "; ".join(
+                                (r.get("missing_columns") or {}).get(
+                                    "only_in_file2", []
+                                )
+                                or []
+                            ),
                             "Error": r.get("error", ""),
                         }
                     )
@@ -851,15 +869,18 @@ class MainWindow(QMainWindow):
                         "File",
                         "Pair_ID",
                         "Status",
-                        "SKU_Col_F1",
-                        "SKU_Col_F2",
-                        "Rows_F1",
-                        "Rows_F2",
+                        "SKU_Col_Baseline",
+                        "SKU_Col_Comparison",
+                        "Baseline_Rows",
+                        "Comparison_Rows",
                         "Common_SKUs",
-                        "Only_In_F1",
-                        "Only_In_F2",
+                        "Only_In_Baseline",
+                        "Only_In_Comparison",
                         "Total_Differences",
                         "Avg_Match_Rate",
+                        "Avg_Valid_Match_Rate",
+                        "Columns_Only_Baseline",
+                        "Columns_Only_Comparison",
                         "Error",
                     ],
                     file_rows,
@@ -916,7 +937,7 @@ class MainWindow(QMainWindow):
             if site1 and site2:
                 writer.writerow(["sku", "column", site1, site2])
             else:
-                writer.writerow(["sku", "column", "Value_F1", "Value_F2"])
+                writer.writerow(["sku", "column", "Baseline", "Comparison"])
             shutil.copyfileobj(f_in, f_out, _EXPORT_COPY_CHUNK)
 
     def _write_merged_diff(self, tmp: Path, diff_paths, site1: str, site2: str) -> None:
@@ -928,7 +949,7 @@ class MainWindow(QMainWindow):
             if site1 and site2:
                 writer.writerow(["sku", "column", site1, site2, "Pair"])
             else:
-                writer.writerow(["sku", "column", "Value_F1", "Value_F2", "Pair"])
+                writer.writerow(["sku", "column", "Baseline", "Comparison", "Pair"])
             for display_name, diff_path in diff_paths:
                 if not Path(diff_path).exists():
                     continue

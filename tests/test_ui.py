@@ -77,7 +77,7 @@ def test_main_window_builds():
         assert window.mode_tabs.count() == 4
         assert window.mode_tabs.tabText(window.settings_tab_index) == "Settings"
         assert window.minimumWidth() >= 1000
-        assert window.results_panel.tabs.count() == 6
+        assert window.results_panel.tabs.count() == 7
     finally:
         window.close()
 
@@ -220,7 +220,7 @@ def test_export_writes_expected_archive_members():
 
                 diff_name = next(n for n in names if n.startswith("Differences_"))
                 header = zf.read(diff_name).decode("utf-8-sig").splitlines()[0]
-                assert header == "sku,column,Value_F1,Value_F2", header
+                assert header == "sku,column,Baseline,Comparison", header
 
                 summary = zf.read("Summary.csv").decode("utf-8-sig")
                 assert "total_pairs" in summary
@@ -336,6 +336,184 @@ def test_action_bar_always_visible_and_wired():
             window._set_all_running(False)
             assert window.run_btn.isEnabled()
             assert window.clear_btn.isEnabled()
+        finally:
+            window.close()
+    finally:
+        for mod, original in zip(stubs, originals):
+            mod.show_message = original
+
+
+def test_api_mode_has_two_independent_projects():
+    """API mode exposes one project selector per side, with composite labels."""
+    _app()
+    import ui.api_mode_tab as api_mod
+    import ui.main_window as mw_mod
+
+    stubs = (mw_mod, api_mod)
+    originals = [mod.show_message for mod in stubs]
+    for mod in stubs:
+        mod.show_message = lambda *args, **kwargs: 0
+    try:
+        window = mw_mod.MainWindow()
+        tab = window.api_tab
+        try:
+            # Two independent project selectors, each with a refresh button.
+            # The combo is editable (type-to-filter) instead of pairing a
+            # separate search box.
+            assert tab.project1_combo is not tab.project2_combo
+            assert tab.project1_combo.objectName() == "project1Combo"
+            assert tab.project2_combo.objectName() == "project2Combo"
+            assert tab.project1_combo.isEditable()
+            assert tab.project2_combo.isEditable()
+            assert tab.project1_combo.completer() is not None
+
+            # Populating side 1 must not touch side 2. The project list is
+            # account-global, so both sides share the same source data.
+            projects = [{"id": 11, "name": "Alpha"}, {"id": 12, "name": "Beta"}]
+            tab._on_projects_received(projects, 1)
+            assert tab.project1_combo.count() == 2
+            assert tab.project2_combo.count() == 0
+
+            tab._on_projects_received(projects, 2)
+            assert tab.project2_combo.count() == 2
+
+            # Selecting a project must not leave stale downstream state, but
+            # build_run_payload still reports the composite label.
+            tab.project1_combo.setCurrentIndex(0)  # Alpha
+            tab.project2_combo.setCurrentIndex(1)  # Beta
+            tab._on_sites_received(
+                [{"id": 101, "name": "shopA"}], 1
+            )
+            tab._on_sites_received(
+                [{"id": 201, "name": "shopB"}], 2
+            )
+            tab.site1_combo.setCurrentIndex(0)
+            tab.site2_combo.setCurrentIndex(0)
+
+            config = window.settings_widget.get_config()
+            # No pairs yet -> payload is None.
+            assert tab.build_run_payload(config) is None
+
+            # Add a pair so the payload is valid, then check the labels embed
+            # the project name (composite "Project / Site").
+            left = {"name": "feed_a", "link": "https://x/a.csv"}
+            right = {"name": "feed_b", "link": "https://y/b.csv"}
+            tab._append_pair(left, right)
+            payload = tab.build_run_payload(config)
+            assert payload["mode"] == "api"
+            assert payload["site1_label"] == "Alpha / shopA"
+            assert payload["site2_label"] == "Beta / shopB"
+
+            # Changing a project clears all pairs (both sides reference
+            # channels that no longer exist).
+            tab.project1_combo.setCurrentIndex(1)  # Alpha -> Beta
+            assert tab._pairs == []
+        finally:
+            window.close()
+    finally:
+        for mod, original in zip(stubs, originals):
+            mod.show_message = original
+
+
+def test_api_mode_site_change_cascades_and_filter_unselects():
+    """Changing a site clears its channels/pairs; the editable combo keeps its
+    full model (filtering is delegated to the QCompleter, not item removal)."""
+    _app()
+    import ui.api_mode_tab as api_mod
+    import ui.main_window as mw_mod
+
+    stubs = (mw_mod, api_mod)
+    originals = [mod.show_message for mod in stubs]
+    for mod in stubs:
+        mod.show_message = lambda *args, **kwargs: 0
+    try:
+        window = mw_mod.MainWindow()
+        tab = window.api_tab
+        try:
+            projects = [{"id": 11, "name": "Alpha"}]
+            tab._on_projects_received(projects, 1)
+            tab._on_projects_received(projects, 2)
+            tab.project1_combo.setCurrentIndex(0)
+            tab.project2_combo.setCurrentIndex(0)
+
+            tab._on_sites_received(
+                [{"id": 101, "name": "shopA"}, {"id": 102, "name": "shopC"}], 1
+            )
+            tab._on_sites_received([{"id": 201, "name": "shopB"}], 2)
+            tab.site1_combo.setCurrentIndex(0)
+            tab.site2_combo.setCurrentIndex(0)
+
+            # Channels + a pair referencing them.
+            ch1 = {"name": "ch1", "link": "https://x/1.csv"}
+            ch2 = {"name": "ch2", "link": "https://y/2.csv"}
+            tab._channels1 = [ch1]
+            tab._channels2 = [ch2]
+            tab._populate_channel_list(tab.channel_list1, tab._channels1)
+            tab._populate_channel_list(tab.channel_list2, tab._channels2)
+            tab._append_pair(ch1, ch2)
+            assert len(tab._pairs) == 1
+
+            # Switching site 1 clears its channels and every pair, but leaves
+            # site 2's channels intact.
+            tab.site1_combo.setCurrentIndex(1)  # shopA -> shopC
+            assert tab._pairs == []
+            assert tab._channels1 == []
+            assert tab.channel_list1.count() == 0
+            assert len(tab._channels2) == 1
+
+            # The editable combo keeps the full model; a filter is applied by
+            # the QCompleter, not by dropping items from the combo itself.
+            tab._on_projects_received(
+                [{"id": 11, "name": "Alpha"}, {"id": 12, "name": "Beta"}], 1
+            )
+            tab.project1_combo.setCurrentIndex(0)  # Alpha selected
+            assert tab.project1_combo.count() == 2
+            assert tab.project1_combo.currentIndex() == 0
+        finally:
+            window.close()
+    finally:
+        for mod, original in zip(stubs, originals):
+            mod.show_message = original
+
+
+def test_api_mode_channel_search_filters_list():
+    """The channel search box hides non-matching items without dropping them."""
+    _app()
+    import ui.api_mode_tab as api_mod
+    import ui.main_window as mw_mod
+
+    stubs = (mw_mod, api_mod)
+    originals = [mod.show_message for mod in stubs]
+    for mod in stubs:
+        mod.show_message = lambda *args, **kwargs: 0
+    try:
+        window = mw_mod.MainWindow()
+        tab = window.api_tab
+        try:
+            channels = [
+                {"name": "feed_en", "link": "https://x/en.csv"},
+                {"name": "feed_de", "link": "https://x/de.csv"},
+                {"name": "feed_fr", "link": "https://x/fr.csv"},
+            ]
+            tab._channels1 = channels
+            tab._populate_channel_list(tab.channel_list1, channels)
+            assert tab.channel_list1.count() == 3
+
+            # Filtering hides non-matching items but keeps the full model.
+            tab._filter_channels(1, "en")
+            visible = [
+                i for i in range(tab.channel_list1.count())
+                if not tab.channel_list1.item(i).isHidden()
+            ]
+            assert len(visible) == 1
+            assert tab.channel_list1.item(visible[0]).text() == "feed_en"
+
+            # Clearing the filter reveals everything again.
+            tab._filter_channels(1, "")
+            assert all(
+                not tab.channel_list1.item(i).isHidden()
+                for i in range(tab.channel_list1.count())
+            )
         finally:
             window.close()
     finally:
@@ -588,19 +766,19 @@ def test_rate_scope_switches_between_aggregate_and_single_pair():
     ]
     assert combo.count() == 1 + len(successful), combo.count()
     assert combo.itemText(0) == "All pairs"
-    assert not panel.column_table.isColumnHidden(8)  # Pairs column visible
+    assert not panel.column_table.isColumnHidden(9)  # Pairs column visible
     assert "Aggregated across" in panel.rate_caption.text()
 
     # Pick the first individual pair: its own columns, no Pairs column.
     combo.setCurrentIndex(1)
     assert "compared in this pair" in panel.rate_caption.text()
-    assert panel.column_table.isColumnHidden(8)
+    assert panel.column_table.isColumnHidden(9)
     pair_stats = results["files"][combo.itemText(1)]["column_stats"]
     assert panel.column_table.rowCount() == len(pair_stats)
 
     # Back to the aggregate restores the merged row count and the column.
     combo.setCurrentIndex(0)
-    assert not panel.column_table.isColumnHidden(8)
+    assert not panel.column_table.isColumnHidden(9)
     assert panel.column_table.rowCount() == len(results["overall_column_stats"])
 
 
@@ -843,12 +1021,14 @@ def test_match_rate_keeps_two_decimals():
 
     assert format_percent(100) == "100.00%"
     assert format_percent(99.6) == "99.60%"
-    assert format_percent(99.999) == "100.00%"  # rounded at the 2nd decimal
+    assert format_percent(99.999) == "99.99%"  # truncated, never rounded up
+    assert format_percent(99.994) == "99.99%"  # truncated, not banker's rounded
     assert format_percent(0.9) == "0.90%"
     assert format_percent(0) == "0.00%"
     assert format_percent(None) == "0.00%"
     assert format_percent(150) == "100.00%"  # clamped
     assert format_percent(-5) == "0.00%"
+
 
 
 def test_export_differences_is_a_config_option():

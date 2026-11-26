@@ -42,6 +42,7 @@ dominated runtime.
 """
 
 import csv
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -55,6 +56,36 @@ import polars as pl
 # A column with no differences must not allocate; every branch below can then
 # use ``.size`` without an is-None check.
 _EMPTY_INDEX = np.empty(0, dtype=np.uint32)
+
+
+def truncate2(value: float) -> float:
+    """Truncate (floor toward zero) a percentage to two decimals.
+
+    Match rates are reported to two decimals, but Python's ``round`` uses
+    banker's rounding and a value like 99.999% would display as 100.00%,
+    implying a perfect match when it is not. Truncation keeps the honest
+    figure: 99.999 -> 99.99, never 100.00.
+    """
+    if value is None:
+        return value
+    if value == 0:
+        return 0.0
+    # ``int`` truncates toward zero for both positive and negative inputs,
+    # matching "floor toward zero" so the sign is preserved.
+    return int(value * 100) / 100.0
+
+
+def _rate_status(rate: float) -> str:
+    """Map a match percentage to a human status label."""
+    if rate == 100:
+        return "PERFECT"
+    if rate >= 95:
+        return "GOOD"
+    if rate >= 80:
+        return "FAIR"
+    if rate >= 50:
+        return "POOR"
+    return "BAD"
 
 
 class ColumnMatchStats:
@@ -424,16 +455,18 @@ class ColumnMatchStats:
                 match_rate = (
                     (exact_matches / total_compared * 100) if total_compared > 0 else 0
                 )
-                if match_rate == 100:
-                    status = "PERFECT"
-                elif match_rate >= 95:
-                    status = "GOOD"
-                elif match_rate >= 80:
-                    status = "FAIR"
-                elif match_rate >= 50:
-                    status = "POOR"
-                else:
-                    status = "BAD"
+                # Valid match rate (calibre A): exclude rows that are empty on
+                # both sides. Two feeds often share a mostly-empty optional
+                # column; counting those empties as "matches" inflated the
+                # headline rate and hid how the actually-populated cells fared.
+                # Here the denominator is "at least one side has a value", and
+                # a one-sided empty still counts as a mismatch (only1/only2 are
+                # part of ``mismatches``, never of ``exact_matches``).
+                valid_total = total_compared - both_nan
+                valid_matches = exact_matches - both_nan
+                valid_match_rate = (
+                    (valid_matches / valid_total * 100) if valid_total > 0 else None
+                )
 
                 stats[col] = {
                     "total_compared": total_compared,
@@ -442,8 +475,18 @@ class ColumnMatchStats:
                     "both_nan": both_nan,
                     "only_file1_nan": only1_count,
                     "only_file2_nan": only2_count,
-                    "match_rate": round(match_rate, 2),
-                    "status": status,
+                    "match_rate": truncate2(match_rate),
+                    "status": _rate_status(match_rate),
+                    "valid_match_rate": (
+                        truncate2(valid_match_rate)
+                        if valid_match_rate is not None
+                        else None
+                    ),
+                    "valid_status": (
+                        _rate_status(valid_match_rate)
+                        if valid_match_rate is not None
+                        else None
+                    ),
                 }
         finally:
             if stream is not None:
@@ -475,18 +518,23 @@ class ColumnMatchStats:
         for col in overall:
             total = overall[col]["total_compared"]
             matches = overall[col]["exact_matches"]
+            both_nan = overall[col]["both_nan"]
             overall[col]["match_rate"] = (
-                round(matches / total * 100, 2) if total > 0 else 0
+                truncate2(matches / total * 100) if total > 0 else 0
             )
-            rate = overall[col]["match_rate"]
-            if rate == 100:
-                overall[col]["status"] = "PERFECT"
-            elif rate >= 95:
-                overall[col]["status"] = "GOOD"
-            elif rate >= 80:
-                overall[col]["status"] = "FAIR"
-            elif rate >= 50:
-                overall[col]["status"] = "POOR"
+            overall[col]["status"] = _rate_status(overall[col]["match_rate"])
+            # Valid rate aggregates the same calibre-A counters: empty-on-both
+            # rows are excluded from both numerator and denominator.
+            valid_total = total - both_nan
+            valid_matches = matches - both_nan
+            if valid_total > 0:
+                overall[col]["valid_match_rate"] = truncate2(
+                    valid_matches / valid_total * 100
+                )
+                overall[col]["valid_status"] = _rate_status(
+                    overall[col]["valid_match_rate"]
+                )
             else:
-                overall[col]["status"] = "BAD"
+                overall[col]["valid_match_rate"] = None
+                overall[col]["valid_status"] = None
         return dict(overall)

@@ -300,6 +300,11 @@ def test_edge_extra_column_on_one_side_is_ignored():
     # only_a exists on one side only, so it cannot be compared.
     assert result["summary"]["columns_compared"] == 1, result["summary"]
     assert result["summary"]["total_differences"] == 1, result["summary"]
+    # ... but it is still reported as a one-sided column for the user to see.
+    assert result["missing_columns"]["only_in_file1"] == ["only_a"], result[
+        "missing_columns"
+    ]
+    assert result["missing_columns"]["only_in_file2"] == [], result["missing_columns"]
 
 
 def test_edge_all_blank_skus_do_not_align():

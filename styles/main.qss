@@ -114,7 +114,8 @@ QPushButton:disabled {
 /* Secondary buttons: quiet outline, never competing with the primary action. */
 QPushButton#browseBtn1,
 QPushButton#browseBtn2,
-QPushButton#refreshProjectsBtn,
+QPushButton#refreshProjects1Btn,
+QPushButton#refreshProjects2Btn,
 QPushButton#fetchSites1Btn,
 QPushButton#fetchSites2Btn,
 QPushButton#fetchChannelsBtn,
@@ -137,7 +138,8 @@ QPushButton#editConfigBtn {
 
 QPushButton#browseBtn1:hover,
 QPushButton#browseBtn2:hover,
-QPushButton#refreshProjectsBtn:hover,
+QPushButton#refreshProjects1Btn:hover,
+QPushButton#refreshProjects2Btn:hover,
 QPushButton#fetchSites1Btn:hover,
 QPushButton#fetchSites2Btn:hover,
 QPushButton#fetchChannelsBtn:hover,
@@ -158,7 +160,8 @@ QPushButton#editConfigBtn:hover {
 
 QPushButton#browseBtn1:disabled,
 QPushButton#browseBtn2:disabled,
-QPushButton#refreshProjectsBtn:disabled,
+QPushButton#refreshProjects1Btn:disabled,
+QPushButton#refreshProjects2Btn:disabled,
 QPushButton#fetchSites1Btn:disabled,
 QPushButton#fetchSites2Btn:disabled,
 QPushButton#fetchChannelsBtn:disabled,
@@ -324,8 +327,8 @@ QPlainTextEdit#SkuLogText {
     color: #344054;
 }
 
-QLineEdit#site1Search,
-QLineEdit#site2Search,
+QLineEdit#channelSearch1,
+QLineEdit#channelSearch2,
 QLineEdit#searchEdit {
     padding: 6px 10px;
     font-size: 12px;

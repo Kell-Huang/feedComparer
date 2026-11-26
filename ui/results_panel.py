@@ -91,6 +91,26 @@ def _elide(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# Tooltip cap for a missing-column list. A feed with hundreds of one-sided
+# columns would otherwise overflow the tooltip into an unreadable wall.
+MAX_TOOLTIP_CHARS = 1000
+
+
+def _missing_columns_tooltip(only_f1: list, only_f2: list) -> str:
+    """Build a tooltip listing one-sided columns, truncated if very large."""
+    lines: List[str] = []
+    if only_f1:
+        lines.append("Only in Baseline:")
+        lines.append(", ".join(only_f1))
+    if only_f2:
+        if lines:
+            lines.append("")
+        lines.append("Only in Comparison:")
+        lines.append(", ".join(only_f2))
+    text = "\n".join(lines)
+    return _elide(text, MAX_TOOLTIP_CHARS)
+
+
 class ResultsPanel(QWidget):
     """Renders merged validator results; exposes diff CSV paths for export."""
 
@@ -152,7 +172,7 @@ class ResultsPanel(QWidget):
         scope_layout.addWidget(self.rate_caption, stretch=1)
         rate_layout.addWidget(scope_bar)
 
-        self.column_table = QTableWidget(0, 9)
+        self.column_table = QTableWidget(0, 10)
         self.column_table.setObjectName("ColumnTable")
         # Header wording: "Status" was vague next to a quality badge, and
         # "Matches/Mismatches/Total" read as the same thing three times.
@@ -161,6 +181,7 @@ class ResultsPanel(QWidget):
                 "Column",
                 "Quality",
                 "Match %",
+                "Valid Match %",
                 "Matched",
                 "Different",
                 "Compared",
@@ -174,13 +195,21 @@ class ResultsPanel(QWidget):
         # a table whose other columns are short.
         rate_header = self.column_table.horizontalHeader()
         rate_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        rate_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         self.column_table.setColumnWidth(2, 96)
+        self.column_table.setColumnWidth(3, 110)
         self.column_table.setItemDelegateForColumn(1, BadgeDelegate(self.column_table))
-        pairs_header = self.column_table.horizontalHeaderItem(8)
+        pairs_header = self.column_table.horizontalHeaderItem(9)
         if pairs_header is not None:
             pairs_header.setToolTip(
                 "How many pairs contain this column. Only meaningful in the "
                 "aggregate view; hidden when a single pair is selected."
+            )
+        valid_header = self.column_table.horizontalHeaderItem(3)
+        if valid_header is not None:
+            valid_header.setToolTip(
+                "Match percentage excluding rows that are empty on both sides. "
+                "A one-sided empty counts as a mismatch."
             )
         rate_layout.addWidget(self.column_table, stretch=1)
         self.tabs.addTab(rate_tab, "Column Match Rates")
@@ -199,27 +228,45 @@ class ResultsPanel(QWidget):
         self.sku_log_text.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.tabs.addTab(self.sku_log_text, "SKU Detection")
 
-        self.file_table = QTableWidget(0, 10)
+        self.file_table = QTableWidget(0, 11)
         self.file_table.setObjectName("FileTable")
         # These two columns hold SKUs present on one side only. "Miss F2"
-        # read as "F2 is missing"; "File 1 only" states which side the SKUs
-        # are on, and keeps the header order matching the data order.
+        # read as "F2 is missing"; "Only in Baseline" states which side the
+        # SKUs are on, and keeps the header order matching the data order.
         self.file_table.setHorizontalHeaderLabels(
             [
                 "File",
                 "Pair",
                 "Status",
                 "SKU Column / Error",
-                "Rows 1",
-                "Rows 2",
+                "Baseline Rows",
+                "Comparison Rows",
                 "Common",
                 "Differences",
-                "File 1 only",
-                "File 2 only",
+                "Only in Baseline",
+                "Only in Comparison",
+                "Missing Cols",
             ]
         )
         self._configure_table(self.file_table, stretch_column=0)
+        missing_header = self.file_table.horizontalHeaderItem(10)
+        if missing_header is not None:
+            missing_header.setToolTip(
+                "Columns present on one side only (excluding the SKU column "
+                "and excluded columns). Hover a cell for the full list."
+            )
         self.tabs.addTab(self.file_table, "Files")
+
+        # Columns present on one side only, per pair. The Files tab shows a
+        # compact count; this tab holds the full per-column list so a large
+        # structural drift (dozens of extra columns) stays readable.
+        self.structure_table = QTableWidget(0, 3)
+        self.structure_table.setObjectName("StructureTable")
+        self.structure_table.setHorizontalHeaderLabels(
+            ["File", "Side", "Missing Columns"]
+        )
+        self._configure_table(self.structure_table, stretch_column=2)
+        self.tabs.addTab(self.structure_table, "Column Structure")
 
         # A caption spells out which side each value column belongs to; the
         # two value columns are otherwise indistinguishable without hovering.
@@ -260,7 +307,7 @@ class ResultsPanel(QWidget):
         self.diff_table = QTableWidget(0, 5)
         self.diff_table.setObjectName("DiffTable")
         self.diff_table.setHorizontalHeaderLabels(
-            ["SKU", "Column", "Value F1", "Value F2", "Pair"]
+            ["SKU", "Column", "Baseline", "Comparison", "Pair"]
         )
         self._configure_table(self.diff_table, stretch_column=2)
         header = self.diff_table.horizontalHeader()
@@ -314,6 +361,7 @@ class ResultsPanel(QWidget):
         self._render_logs(results)
         self._render_sku_log(results)
         self._render_files(results)
+        self._render_structure(results)
         self._render_diffs(results)
         self.placeholder.setVisible(False)
         self.tabs.setVisible(True)
@@ -337,12 +385,14 @@ class ResultsPanel(QWidget):
         self.diff_scope_combo.blockSignals(False)
         self.column_table.clearSpans()
         self.file_table.clearSpans()
+        self.structure_table.clearSpans()
         self.diff_table.clearSpans()
         self.column_table.setRowCount(0)
         self.file_table.setRowCount(0)
+        self.structure_table.setRowCount(0)
         self.diff_table.setRowCount(0)
         self.diff_table.setHorizontalHeaderLabels(
-            ["SKU", "Column", "Value F1", "Value F2", "Pair"]
+            ["SKU", "Column", "Baseline", "Comparison", "Pair"]
         )
         self.tabs.setCurrentIndex(TAB_SUMMARY)
         self.tabs.setVisible(False)
@@ -398,6 +448,7 @@ class ResultsPanel(QWidget):
         total_diffs = overall.get("total_diffs", 0)
         total_missing = overall.get("total_missing", 0)
         avg_rate = overall.get("avg_match_rate", 0)
+        avg_valid_rate = overall.get("avg_valid_match_rate")
 
         source = results.get("source", "file")
         site1 = results.get("site1_label", "") or "—"
@@ -447,6 +498,12 @@ class ResultsPanel(QWidget):
         parts.append(kv("Differences found", f"{total_diffs:,}"))
         parts.append(kv("Missing SKUs", f"{total_missing:,}"))
         parts.append(kv("Overall match rate", format_percent(avg_rate)))
+        parts.append(
+            kv(
+                "Overall valid match rate",
+                format_percent(avg_valid_rate) if avg_valid_rate is not None else "—",
+            )
+        )
         parts.append("</table>")
 
         parts.append(
@@ -476,7 +533,7 @@ class ResultsPanel(QWidget):
             self.rate_caption.clear()
             self._show_empty_message(
                 self.column_table,
-                9,
+                10,
                 "No columns compared. All pairs may have failed to download "
                 "or share no common columns.",
             )
@@ -540,11 +597,11 @@ class ResultsPanel(QWidget):
 
         self.rate_caption.setText(caption)
         self.rate_caption.setToolTip(caption)
-        self.column_table.setColumnHidden(8, not is_aggregate)
+        self.column_table.setColumnHidden(9, not is_aggregate)
 
         self._align_headers(
             self.column_table,
-            {0: LEFT, 1: Qt.AlignCenter, **{c: RIGHT for c in range(2, 9)}},
+            {0: LEFT, 1: Qt.AlignCenter, **{c: RIGHT for c in range(2, 10)}},
         )
 
         self.column_table.clearSpans()
@@ -568,7 +625,7 @@ class ResultsPanel(QWidget):
             # the delegate is ever removed.
             badge.setTextAlignment(Qt.AlignCenter)
             badge.setData(Qt.UserRole, (label_text, background, foreground))
-            badge.setToolTip(f"{rate:.2f}% match")
+            badge.setToolTip(f"{format_percent(rate, suffix=False)}% match")
             self.column_table.setItem(row, 1, badge)
 
             rate_item = _number_cell(format_percent(rate))
@@ -576,25 +633,41 @@ class ResultsPanel(QWidget):
             rate_item.setFont(_bold(self.column_table.font()))
             self.column_table.setItem(row, 2, rate_item)
 
+            valid_rate = stats.get("valid_match_rate")
+            if valid_rate is None:
+                valid_item = _number_cell("—")
+                valid_item.setForeground(QColor(TEXT_SECONDARY))
+            else:
+                valid_label, valid_bg, valid_fg = status_style(
+                    stats.get("valid_status", "BAD")
+                )
+                valid_item = _number_cell(format_percent(valid_rate))
+                valid_item.setForeground(QColor(valid_fg))
+                valid_item.setFont(_bold(self.column_table.font()))
+                valid_item.setToolTip(
+                    f"{format_percent(valid_rate, suffix=False)}% of rows with a value on at least one side"
+                )
+            self.column_table.setItem(row, 3, valid_item)
+
             self.column_table.setItem(
-                row, 3, _number_cell(f"{stats.get('exact_matches', 0):,}")
+                row, 4, _number_cell(f"{stats.get('exact_matches', 0):,}")
             )
             self.column_table.setItem(
-                row, 4, _number_cell(f"{stats.get('mismatches', 0):,}")
+                row, 5, _number_cell(f"{stats.get('mismatches', 0):,}")
             )
             self.column_table.setItem(
-                row, 5, _number_cell(f"{stats.get('total_compared', 0):,}")
+                row, 6, _number_cell(f"{stats.get('total_compared', 0):,}")
             )
             self.column_table.setItem(
-                row, 6, _number_cell(f"{stats.get('both_nan', 0):,}")
+                row, 7, _number_cell(f"{stats.get('both_nan', 0):,}")
             )
             one_side = stats.get("only_file1_nan", 0) + stats.get("only_file2_nan", 0)
-            self.column_table.setItem(row, 7, _number_cell(f"{one_side:,}"))
+            self.column_table.setItem(row, 8, _number_cell(f"{one_side:,}"))
 
             file_count = stats.get("file_count", 1)
             pairs_item = _number_cell(f"{file_count:,}")
             pairs_item.setToolTip(f"Column present in {file_count} pair(s)")
-            self.column_table.setItem(row, 8, pairs_item)
+            self.column_table.setItem(row, 9, pairs_item)
 
     def _render_logs(self, results: dict) -> None:
         lines: List[str] = []
@@ -660,14 +733,14 @@ class ResultsPanel(QWidget):
         if not files:
             self._show_empty_message(
                 self.file_table,
-                10,
+                11,
                 "No files were processed. This usually means every pair "
                 "failed to download.",
             )
             return
 
         self._align_headers(
-            self.file_table, {0: LEFT, 1: LEFT, **{c: RIGHT for c in range(4, 10)}}
+            self.file_table, {0: LEFT, 1: LEFT, **{c: RIGHT for c in range(4, 11)}}
         )
         self.file_table.setRowCount(len(files))
 
@@ -719,6 +792,19 @@ class ResultsPanel(QWidget):
                     row, 9, _number_cell(f"{s.get('only_in_file2', 0):,}")
                 )
 
+                missing = result.get("missing_columns", {}) or {}
+                missing_f1 = missing.get("only_in_file1", []) or []
+                missing_f2 = missing.get("only_in_file2", []) or []
+                missing_count = len(missing_f1) + len(missing_f2)
+                if missing_count:
+                    missing_item = _number_cell(f"{missing_count:,}")
+                    missing_item.setForeground(QColor(WARNING))
+                    tooltip = _missing_columns_tooltip(missing_f1, missing_f2)
+                    missing_item.setToolTip(tooltip)
+                    self.file_table.setItem(row, 10, missing_item)
+                else:
+                    self.file_table.setItem(row, 10, _number_cell("—"))
+
                 diff_path = result.get("diff_csv_path")
                 if diff_path and Path(diff_path).exists():
                     self._diff_csv_paths.append((display_name, diff_path))
@@ -753,9 +839,48 @@ class ResultsPanel(QWidget):
                 err_item.setToolTip(error)
                 self.file_table.setItem(row, 3, err_item)
 
+    def _render_structure(self, results: dict) -> None:
+        """Fill the Column Structure tab with per-pair missing-column lists."""
+        files = results.get("files", {})
+        self.structure_table.clearSpans()
+
+        rows = []
+        for display_name, result in files.items():
+            if result.get("status") != "success":
+                continue
+            missing = result.get("missing_columns", {}) or {}
+            f1 = missing.get("only_in_file1", []) or []
+            f2 = missing.get("only_in_file2", []) or []
+            if f1:
+                rows.append((display_name, "Only in Baseline", ", ".join(f1)))
+            if f2:
+                rows.append((display_name, "Only in Comparison", ", ".join(f2)))
+
+        if not rows:
+            self._show_empty_message(
+                self.structure_table,
+                3,
+                "No structural column differences — every compared pair shares "
+                "the same column set.",
+            )
+            return
+
+        self._align_headers(self.structure_table, {0: LEFT, 1: LEFT, 2: LEFT})
+        self.structure_table.setRowCount(len(rows))
+        for row, (name, side, cols) in enumerate(rows):
+            name_item = QTableWidgetItem(name)
+            name_item.setToolTip(name)
+            self.structure_table.setItem(row, 0, name_item)
+            side_item = QTableWidgetItem(side)
+            side_item.setForeground(QColor(TEXT_SECONDARY))
+            self.structure_table.setItem(row, 1, side_item)
+            cols_item = QTableWidgetItem(cols)
+            cols_item.setToolTip(cols)
+            self.structure_table.setItem(row, 2, cols_item)
+
     def _render_diffs(self, results: dict) -> None:
-        site1_label = results.get("site1_label", "") or "Value F1"
-        site2_label = results.get("site2_label", "") or "Value F2"
+        site1_label = results.get("site1_label", "") or "Baseline"
+        site2_label = results.get("site2_label", "") or "Comparison"
         site1_path = results.get("site1_path", "") or ""
         site2_path = results.get("site2_path", "") or ""
         self.diff_table.setHorizontalHeaderLabels(

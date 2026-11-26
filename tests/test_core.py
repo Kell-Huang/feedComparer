@@ -15,7 +15,7 @@ from core.logger import DebugLogger
 from core.normalizer import SKUNormalizer
 from core.reader import FileReader
 from core.sku_detector import SKUColumnDetector
-from core.stats import ColumnMatchStats
+from core.stats import ColumnMatchStats, truncate2
 from core.validator import FastBatchValidator
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -274,6 +274,124 @@ def test_validator_main_file_exact_counts():
     # file they came from, so a zero-padded source stays zero-padded.
     assert result["missing_in_file2"] == ["00036", "00037", "00038"]
     assert result["missing_in_file1"] == ["39", "40"]
+
+
+def test_validator_missing_columns():
+    """One-sided columns surface as a sorted structure-difference report.
+
+    The SKU column, the internal _sku_norm key and excluded keywords must all
+    be omitted, and matching must be case-sensitive so a column that merely
+    differs by case is still reported.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dir_a = root / "a"
+        dir_b = root / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        # A has "extra_a"; B has "extra_b"; both share "sku"/"title".
+        # "color" (A) vs "Color" (B) differ only by case -> still reported.
+        header_a = ["sku", "title", "extra_a", "color"]
+        header_b = ["sku", "title", "extra_b", "Color"]
+        rows_a = [["1", "Widget", "x", "red"]]
+        rows_b = [["1", "Widget", "y", "blue"]]
+        import csv
+
+        for path, header, rows in (
+            (dir_a / "feed.csv", header_a, rows_a),
+            (dir_b / "feed.csv", header_b, rows_b),
+        ):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(header)
+                w.writerows(rows)
+
+        validator = FastBatchValidator(
+            str(dir_a),
+            str(dir_b),
+            "sku",
+            [],
+            exclude_keywords=["extra_b"],
+        )
+        try:
+            results = validator.validate_all_parallel()
+        finally:
+            validator.cleanup()
+
+    result = results["files"]["feed.csv"]
+    assert result["status"] == "success"
+    missing = result["missing_columns"]
+    # extra_b is excluded by keyword; sku and _sku_norm are never reported.
+    assert missing["only_in_file1"] == ["color", "extra_a"]
+    assert missing["only_in_file2"] == ["Color"]
+
+
+def test_valid_match_rate_excludes_both_empty():
+    """Calibre A: rows empty on both sides never inflate the match rate.
+
+    A column where most rows are empty on both sides must not read as ~100%
+    matched. The valid rate is computed over rows with a value on at least one
+    side, and a one-sided empty counts as a mismatch.
+    """
+    # 10 rows: 6 empty on both, 1 matching value, 1 mismatching value, and 2
+    # one-sided empties (one per side).
+    sku = pl.Series("_sku_norm", [str(i) for i in range(10)])
+    col1 = pl.Series(
+        "col",
+        [None, None, None, None, None, None, "A", "B", "C", None],
+    )
+    col2 = pl.Series(
+        "col",
+        [None, None, None, None, None, None, "A", "X", None, "D"],
+    )
+    df1 = pl.DataFrame([sku, col1])
+    df2 = pl.DataFrame([sku, col2])
+
+    stats = ColumnMatchStats.calculate(
+        df1, df2, "sku", "sku", ["col"], None
+    )
+    s = stats["col"]
+
+    # Both-empty rows are counted but must not feed the valid rate.
+    assert s["both_nan"] == 6
+    # Non-empty matches: exactly one ("A" == "A").
+    assert s["exact_matches"] == 7  # 6 both-empty + 1 real match
+    # Mismatches: "B" vs "X" plus the two one-sided empties.
+    assert s["mismatches"] == 3
+
+    # Valid rate = (exact_matches - both_nan) / (total - both_nan)
+    #           = (7 - 6) / (10 - 6) = 1 / 4 = 25%.
+    assert s["valid_match_rate"] == 25.0
+    assert s["valid_status"] == "BAD"
+
+    # The original rate still counts the empties as matches.
+    assert s["match_rate"] == 70.0
+
+
+def test_valid_match_rate_none_when_all_empty():
+    """A column empty on both sides everywhere has no valid rate (not 0%)."""
+    sku = pl.Series("_sku_norm", ["1", "2", "3"])
+    empty = pl.Series("col", [None, None, None])
+    df = pl.DataFrame([sku, empty])
+
+    stats = ColumnMatchStats.calculate(df, df, "sku", "sku", ["col"], None)
+    s = stats["col"]
+    assert s["both_nan"] == 3
+    assert s["valid_match_rate"] is None
+    assert s["valid_status"] is None
+
+
+def test_truncate2_never_rounds_up():
+    """Match rates truncate to two decimals instead of banker's rounding."""
+    assert truncate2(100) == 100.0
+    assert truncate2(99.999) == 99.99
+    assert truncate2(99.994) == 99.99  # not rounded up to 100.00
+    assert truncate2(99.6) == 99.6
+    assert truncate2(25.0) == 25.0
+    assert truncate2(0.001) == 0.0
+    assert truncate2(0) == 0.0
+    assert truncate2(None) is None
+    assert truncate2(-1.239) == -1.23  # truncates toward zero, sign preserved
 
 
 def test_validator_diff_csv_contents():

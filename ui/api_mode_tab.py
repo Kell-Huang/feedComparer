@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
+from shiboken6 import isValid as _shiboken_is_valid
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QCompleter,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -97,8 +99,16 @@ class ApiModeTab(QWidget):
         self._is_running = False
         self._pending_channel_fetches = 0
 
+        # Last explicit selection per side, keyed by 1/2. The combo itself can
+        # be transiently emptied (e.g. a search filter hiding the chosen item),
+        # so the "what did the user actually pick" state must outlive the combo's
+        # currentData(), which is lost the moment the combo is cleared.
+        self._selected_project_id = {1: None, 2: None}
+        self._selected_site_id = {1: None, 2: None}
+
         # Live worker references; QThread objects must outlive their run.
-        self._worker_projects: Optional[FetchProjectsWorker] = None
+        self._worker_projects1: Optional[FetchProjectsWorker] = None
+        self._worker_projects2: Optional[FetchProjectsWorker] = None
         self._worker_sites1: Optional[FetchSitesWorker] = None
         self._worker_sites2: Optional[FetchSitesWorker] = None
         self._worker_ch1: Optional[FetchChannelsWorker] = None
@@ -107,28 +117,65 @@ class ApiModeTab(QWidget):
         self._build_ui()
 
     # ------------------------------------------------------------------
+    # Worker lifetime helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _worker_running(worker) -> bool:
+        """True if ``worker`` is a live, still-running QThread.
+
+        A finished Fetch* worker is scheduled for ``deleteLater`` and its C++
+        object is destroyed once the event loop processes it, yet the owning
+        attribute may still hold the stale Python wrapper. Calling
+        ``isRunning()`` on such a wrapper raises
+        ``RuntimeError: libshiboken: Internal C++ object already deleted``.
+        Guard against both the deleted-C++ race (``shiboken.isValid``) and the
+        not-yet-started / finished-but-not-deleted cases.
+        """
+        if worker is None:
+            return False
+        try:
+            return _shiboken_is_valid(worker) and worker.isRunning()
+        except RuntimeError:
+            return False
+
+    def _clear_fetch_worker(self, which: str) -> None:
+        """Drop a stale worker reference after it has finished.
+
+        ``which`` is one of ``projects1`` / ``projects2`` / ``sites1`` /
+        ``sites2`` / ``ch1`` / ``ch2``. Resetting the reference to ``None``
+        keeps ``_refresh_interactive_state`` from ever dereferencing a deleted
+        C++ object, and releases the Python wrapper so Qt can reclaim it.
+        """
+        if which == "projects1":
+            self._worker_projects1 = None
+        elif which == "projects2":
+            self._worker_projects2 = None
+        elif which == "sites1":
+            self._worker_sites1 = None
+        elif which == "sites2":
+            self._worker_sites2 = None
+        elif which == "ch1":
+            self._worker_ch1 = None
+        elif which == "ch2":
+            self._worker_ch2 = None
+
+    # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
         layout, _scroll = scrollable_container(self, spacing=8)
 
-        # Project row
-        project_group = QGroupBox("Project")
-        project_group.setObjectName("projectGroup")
-        project_row = QHBoxLayout(project_group)
-        project_row.addWidget(QLabel("Project:"))
-        self.project_combo = QComboBox()
-        self.project_combo.setObjectName("projectCombo")
-        self.project_combo.setMinimumWidth(220)
-        project_row.addWidget(self.project_combo, stretch=1)
-        self.refresh_projects_btn = QPushButton("Refresh Projects")
-        self.refresh_projects_btn.setObjectName("refreshProjectsBtn")
-        self.refresh_projects_btn.clicked.connect(
-            lambda checked=False: self._on_refresh_projects()
-        )
-        project_row.addWidget(self.refresh_projects_btn)
-        layout.addWidget(project_group)
+        # Project row: one independent selector per side, so the two sides may
+        # live under different projects. Each side's project → site → channel
+        # chain is self-contained, matching the left/right Baseline/Comparison
+        # symmetry used everywhere else in this tab.
+        projects_row = QHBoxLayout()
+        projects_row.setSpacing(8)
+        projects_row.addWidget(self._build_project_group(project_num=1), stretch=1)
+        projects_row.addWidget(self._build_project_group(project_num=2), stretch=1)
+        layout.addLayout(projects_row)
 
         # Sites row (side by side)
         sites_row = QHBoxLayout()
@@ -150,6 +197,13 @@ class ApiModeTab(QWidget):
         left_title = QLabel("Site 1 Channels")
         left_title.setObjectName("leftChannelsTitle")
         left_side.addWidget(left_title)
+        self.channel_search1 = QLineEdit()
+        self.channel_search1.setObjectName("channelSearch1")
+        self.channel_search1.setPlaceholderText("Filter channels...")
+        self.channel_search1.textChanged.connect(
+            lambda text: self._filter_channels(1, text)
+        )
+        left_side.addWidget(self.channel_search1)
         self.channel_list1 = QListWidget()
         self.channel_list1.setObjectName("channelList1")
         self.channel_list1.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -161,6 +215,13 @@ class ApiModeTab(QWidget):
         right_title = QLabel("Site 2 Channels")
         right_title.setObjectName("rightChannelsTitle")
         right_side.addWidget(right_title)
+        self.channel_search2 = QLineEdit()
+        self.channel_search2.setObjectName("channelSearch2")
+        self.channel_search2.setPlaceholderText("Filter channels...")
+        self.channel_search2.textChanged.connect(
+            lambda text: self._filter_channels(2, text)
+        )
+        right_side.addWidget(self.channel_search2)
         self.channel_list2 = QListWidget()
         self.channel_list2.setObjectName("channelList2")
         self.channel_list2.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -235,6 +296,65 @@ class ApiModeTab(QWidget):
 
         layout.addStretch()
 
+    def _make_searchable_combo(self, combo: QComboBox, placeholder: str) -> None:
+        """Turn a combo into an editable, type-to-filter dropdown.
+
+        Replaces the old "separate search box + combo" two-row layout with a
+        single widget: the user types and the popup filters to matching items
+        (matched case-insensitively against the item text, which includes both
+        the display name and its `` (ID: …)`` suffix). ``currentData()`` still
+        carries the underlying id, so downstream logic is unchanged.
+        """
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = QCompleter(combo)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setModel(combo.model())
+        completer.activated.connect(combo.setCurrentText)
+        combo.setCompleter(completer)
+        line_edit = combo.lineEdit()
+        line_edit.setPlaceholderText(placeholder)
+
+    def _build_project_group(self, project_num: int) -> QGroupBox:
+        title = "Project 1 (Baseline)" if project_num == 1 else "Project 2 (Comparison)"
+        group = QGroupBox(title)
+        group.setObjectName(f"project{project_num}Group")
+        grid = QGridLayout(group)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+
+        grid.addWidget(QLabel("Project:"), 0, 0)
+        combo = QComboBox()
+        combo.setObjectName(f"project{project_num}Combo")
+        combo.setMinimumWidth(180)
+        # Changing the project invalidates everything downstream on that side:
+        # sites, channels and any pairs that referenced them.
+        combo.currentIndexChanged.connect(
+            lambda index, n=project_num: self._on_project_changed(n)
+        )
+        self._make_searchable_combo(combo, "Search projects...")
+        grid.addWidget(combo, 0, 1, 1, 2)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setObjectName(f"refreshProjects{project_num}Btn")
+        refresh_btn.clicked.connect(
+            lambda checked=False, n=project_num: self._on_refresh_projects(n)
+        )
+        grid.addWidget(refresh_btn, 0, 3)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+
+        if project_num == 1:
+            self.project1_combo = combo
+            self.refresh_projects1_btn = refresh_btn
+        else:
+            self.project2_combo = combo
+            self.refresh_projects2_btn = refresh_btn
+        return group
+
     def _build_site_group(self, site_num: int) -> QGroupBox:
         title = "Site 1 (Baseline)" if site_num == 1 else "Site 2 (Comparison)"
         group = QGroupBox(title)
@@ -247,6 +367,13 @@ class ApiModeTab(QWidget):
         combo = QComboBox()
         combo.setObjectName(f"site{site_num}Combo")
         combo.setMinimumWidth(180)
+        # Changing the site invalidates its channels and every pair, mirroring
+        # the project-level cascade so a stale pair can never run against the
+        # wrong site's channels.
+        combo.currentIndexChanged.connect(
+            lambda index, n=site_num: self._on_site_changed(n)
+        )
+        self._make_searchable_combo(combo, "Search sites...")
         grid.addWidget(combo, 0, 1, 1, 2)
 
         fetch_btn = QPushButton("Fetch")
@@ -256,24 +383,14 @@ class ApiModeTab(QWidget):
         )
         grid.addWidget(fetch_btn, 0, 3)
 
-        search_edit = QLineEdit()
-        search_edit.setObjectName(f"site{site_num}Search")
-        search_edit.setPlaceholderText("Filter sites...")
-        search_edit.textChanged.connect(
-            lambda text, n=site_num: self._filter_sites(n, text)
-        )
-        grid.addWidget(search_edit, 1, 0, 1, 4)
-
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(2, 1)
 
         if site_num == 1:
             self.site1_combo = combo
-            self.site1_search = search_edit
             self.fetch_sites1_btn = fetch_btn
         else:
             self.site2_combo = combo
-            self.site2_search = search_edit
             self.fetch_sites2_btn = fetch_btn
         return group
 
@@ -289,28 +406,25 @@ class ApiModeTab(QWidget):
         """
         running = self._is_running
         fetching_channels = self._pending_channel_fetches > 0
-        fetching_projects = (
-            self._worker_projects is not None and self._worker_projects.isRunning()
-        )
-        fetching_sites1 = (
-            self._worker_sites1 is not None and self._worker_sites1.isRunning()
-        )
-        fetching_sites2 = (
-            self._worker_sites2 is not None and self._worker_sites2.isRunning()
-        )
+        fetching_projects1 = self._worker_running(self._worker_projects1)
+        fetching_projects2 = self._worker_running(self._worker_projects2)
+        fetching_sites1 = self._worker_running(self._worker_sites1)
+        fetching_sites2 = self._worker_running(self._worker_sites2)
         can_edit_pairs = not running and not fetching_channels
 
-        self.refresh_projects_btn.setEnabled(not running and not fetching_projects)
+        self.refresh_projects1_btn.setEnabled(not running and not fetching_projects1)
+        self.refresh_projects2_btn.setEnabled(not running and not fetching_projects2)
         self.fetch_channels_btn.setEnabled(not running and not fetching_channels)
-        self.project_combo.setEnabled(not running)
+        self.project1_combo.setEnabled(not running)
+        self.project2_combo.setEnabled(not running)
         self.site1_combo.setEnabled(not running)
         self.site2_combo.setEnabled(not running)
-        self.site1_search.setEnabled(not running)
-        self.site2_search.setEnabled(not running)
         self.fetch_sites1_btn.setEnabled(not running and not fetching_sites1)
         self.fetch_sites2_btn.setEnabled(not running and not fetching_sites2)
         self.channel_list1.setEnabled(not running)
         self.channel_list2.setEnabled(not running)
+        self.channel_search1.setEnabled(not running)
+        self.channel_search2.setEnabled(not running)
         self.add_pair_btn.setEnabled(can_edit_pairs)
         self.auto_fill_btn.setEnabled(can_edit_pairs)
         self.clear_pairs_btn.setEnabled(can_edit_pairs)
@@ -320,27 +434,127 @@ class ApiModeTab(QWidget):
     # Worker: projects
     # ------------------------------------------------------------------
 
-    def _on_refresh_projects(self) -> None:
+    def _on_refresh_projects(self, project_num: int) -> None:
         if self._is_running:
             return
-        self._worker_projects = FetchProjectsWorker(
+        worker = FetchProjectsWorker(
             self._base_url,
             self._headers,
             self._verify_ssl,
         )
-        self._worker_projects.log.connect(self.log.emit)
-        self._worker_projects.data_ready.connect(self._on_projects_received)
-        self._worker_projects.error.connect(self._on_worker_error)
-        self._worker_projects.finished.connect(self._worker_projects.deleteLater)
-        self._worker_projects.start()
+        worker.log.connect(self.log.emit)
+        worker.data_ready.connect(
+            lambda projects, n=project_num: self._on_projects_received(projects, n)
+        )
+        worker.error.connect(self._on_worker_error)
+        worker.finished.connect(worker.deleteLater)
+        if project_num == 1:
+            self._worker_projects1 = worker
+            worker.finished.connect(
+                lambda: self._clear_fetch_worker("projects1")
+            )
+        else:
+            self._worker_projects2 = worker
+            worker.finished.connect(
+                lambda: self._clear_fetch_worker("projects2")
+            )
+        worker.start()
         self._refresh_interactive_state()
 
-    def _on_projects_received(self, projects: List[dict]) -> None:
+    def _on_projects_received(self, projects: List[dict], project_num: int) -> None:
         self._projects = projects
-        self.project_combo.clear()
-        for p in projects:
-            self.project_combo.addItem(f"{p['name']} (ID: {p['id']})", p["id"])
+        combo = self.project1_combo if project_num == 1 else self.project2_combo
+        self._populate_project_combo(combo, projects, project_num)
         self._refresh_interactive_state()
+
+    def _populate_project_combo(
+        self, combo: QComboBox, projects: List[dict], project_num: int
+    ) -> None:
+        # Preserve the current selection, mirroring _populate_site_combo. The
+        # previous id comes from the persistent selection record rather than
+        # combo.currentData(), because a prior keystroke may already have
+        # cleared the editable line and lost currentData(). Filtering is now
+        # delegated to the combo's QCompleter, so every item is always present
+        # in the model and currentData() stays intact.
+        previous = self._selected_project_id[project_num]
+        combo.blockSignals(True)
+        combo.clear()
+        restore_index = -1
+        for p in projects:
+            name = p["name"]
+            pid = str(p["id"])
+            combo.addItem(f"{name} (ID: {pid})", p["id"])
+            if p["id"] == previous:
+                restore_index = combo.count() - 1
+        if restore_index >= 0:
+            combo.setCurrentIndex(restore_index)
+        combo.blockSignals(False)
+        if restore_index >= 0:
+            self._selected_project_id[project_num] = previous
+        elif previous is None and combo.currentData() is not None:
+            self._selected_project_id[project_num] = combo.currentData()
+
+    def _on_project_changed(self, project_num: int) -> None:
+        """Invalidate everything downstream of a changed project selection.
+
+        A stale site/channel/pair referencing the previous project would let a
+        run proceed against channels that no longer exist, so the whole chain
+        on that side is cleared. Side 2 is untouched (each side is independent).
+        """
+        if self._is_running:
+            return
+        combo = self.project1_combo if project_num == 1 else self.project2_combo
+        self._selected_project_id[project_num] = combo.currentData()
+        if project_num == 1:
+            self._sites1_all = []
+            self.site1_combo.clear()
+            self._channels1 = []
+            self.channel_list1.clear()
+            self.channel_search1.clear()
+            self._drop_all_pairs()
+        else:
+            self._sites2_all = []
+            self.site2_combo.clear()
+            self._channels2 = []
+            self.channel_list2.clear()
+            self.channel_search2.clear()
+            self._drop_all_pairs()
+
+    def _drop_all_pairs(self) -> None:
+        """Clear all pairs after a project selection changes.
+
+        In API mode every pair references a channel from *both* sides, so a
+        project change on either side leaves every pair pointing at a channel
+        that no longer exists. The safe, correct move is to drop them all and
+        let the user re-pair after re-fetching channels.
+        """
+        if not self._pairs:
+            return
+        self._pairs = []
+        self._pair_seq = 0
+        self._render_pairs()
+
+    def _on_site_changed(self, site_num: int) -> None:
+        """Invalidate a side's channels and pairs after its site changes.
+
+        Channels are fetched per site, so a changed site leaves the channel
+        list and any pairs built from it stale. Clearing them here keeps the
+        pairing table honest — without it a user could run a pair whose URLs
+        still point at the previous site's channels.
+        """
+        if self._is_running:
+            return
+        combo = self.site1_combo if site_num == 1 else self.site2_combo
+        self._selected_site_id[site_num] = combo.currentData()
+        if site_num == 1:
+            self._channels1 = []
+            self.channel_list1.clear()
+            self.channel_search1.clear()
+        else:
+            self._channels2 = []
+            self.channel_list2.clear()
+            self.channel_search2.clear()
+        self._drop_all_pairs()
 
     def _on_worker_error(self, message: str) -> None:
         self.log.emit(f"Error: {message}")
@@ -353,12 +567,13 @@ class ApiModeTab(QWidget):
     def _on_fetch_sites(self, site_num: int) -> None:
         if self._is_running:
             return
-        project_id = self.project_combo.currentData()
+        combo = self.project1_combo if site_num == 1 else self.project2_combo
+        project_id = combo.currentData()
         if not project_id:
             show_message(
                 self,
                 "No Project",
-                "Select a project first.",
+                f"Select a project for side {site_num} first.",
                 QMessageBox.Warning,
             )
             return
@@ -377,47 +592,51 @@ class ApiModeTab(QWidget):
         worker.finished.connect(worker.deleteLater)
         if site_num == 1:
             self._worker_sites1 = worker
+            worker.finished.connect(
+                lambda: self._clear_fetch_worker("sites1")
+            )
         else:
             self._worker_sites2 = worker
+            worker.finished.connect(
+                lambda: self._clear_fetch_worker("sites2")
+            )
         worker.start()
         self._refresh_interactive_state()
 
     def _on_sites_received(self, sites: List[dict], site_num: int) -> None:
         if site_num == 1:
             self._sites1_all = sites
-            self._populate_site_combo(self.site1_combo, sites, "")
+            self._populate_site_combo(self.site1_combo, sites, site_num)
         else:
             self._sites2_all = sites
-            self._populate_site_combo(self.site2_combo, sites, "")
+            self._populate_site_combo(self.site2_combo, sites, site_num)
         self._refresh_interactive_state()
 
     def _populate_site_combo(
-        self, combo: QComboBox, sites: List[dict], filter_text: str
+        self, combo: QComboBox, sites: List[dict], site_num: int
     ) -> None:
-        # Preserve the current selection across a filter keystroke, otherwise
-        # typing in the search box silently resets the chosen site.
-        previous = combo.currentData()
+        # Preserve the current selection, otherwise typing in the editable
+        # combo silently resets the chosen site. The previous id comes from the
+        # persistent selection record, since a prior keystroke may have cleared
+        # the line and lost currentData(). Filtering is delegated to the
+        # combo's QCompleter, so every item stays in the model.
+        previous = self._selected_site_id[site_num]
         combo.blockSignals(True)
         combo.clear()
-        needle = filter_text.strip().lower()
         restore_index = -1
         for s in sites:
             name = s["name"]
             sid = str(s["id"])
-            if needle and needle not in name.lower() and needle not in sid:
-                continue
             combo.addItem(f"{name} (ID: {sid})", s["id"])
             if s["id"] == previous:
                 restore_index = combo.count() - 1
         if restore_index >= 0:
             combo.setCurrentIndex(restore_index)
         combo.blockSignals(False)
-
-    def _filter_sites(self, site_num: int, text: str) -> None:
-        if site_num == 1:
-            self._populate_site_combo(self.site1_combo, self._sites1_all, text)
-        else:
-            self._populate_site_combo(self.site2_combo, self._sites2_all, text)
+        if restore_index >= 0:
+            self._selected_site_id[site_num] = previous
+        elif previous is None and combo.currentData() is not None:
+            self._selected_site_id[site_num] = combo.currentData()
 
     # ------------------------------------------------------------------
     # Worker: channels
@@ -446,6 +665,8 @@ class ApiModeTab(QWidget):
         self._channels2 = []
         self.channel_list1.clear()
         self.channel_list2.clear()
+        self.channel_search1.clear()
+        self.channel_search2.clear()
         self._clear_pairs_internal()
         self.log.emit("Fetching channels for both sites...")
         self._refresh_interactive_state()
@@ -460,6 +681,7 @@ class ApiModeTab(QWidget):
         w1.data_ready.connect(lambda ch: self._on_channels_received(ch, 1))
         w1.error.connect(lambda e: self._on_channel_error(e, 1))
         w1.finished.connect(w1.deleteLater)
+        w1.finished.connect(lambda: self._clear_fetch_worker("ch1"))
 
         w2 = FetchChannelsWorker(
             self._base_url,
@@ -471,6 +693,7 @@ class ApiModeTab(QWidget):
         w2.data_ready.connect(lambda ch: self._on_channels_received(ch, 2))
         w2.error.connect(lambda e: self._on_channel_error(e, 2))
         w2.finished.connect(w2.deleteLater)
+        w2.finished.connect(lambda: self._clear_fetch_worker("ch2"))
 
         self._worker_ch1 = w1
         self._worker_ch2 = w2
@@ -507,6 +730,20 @@ class ApiModeTab(QWidget):
             item.setText(ch["name"])
             item.setData(Qt.UserRole, ch)
             list_widget.addItem(item)
+
+    def _filter_channels(self, which: int, text: str) -> None:
+        """Hide channels whose name doesn't match the search text.
+
+        Filtering uses ``setHidden`` rather than rebuilding the list, so the
+        underlying items (and their ``UserRole`` channel dicts) stay intact and
+        a selection survives a filter keystroke.
+        """
+        list_widget = self.channel_list1 if which == 1 else self.channel_list2
+        needle = text.strip().lower()
+        for i in range(list_widget.count()):
+            item = list_widget.item(i)
+            name = item.text().lower()
+            item.setHidden(bool(needle) and needle not in name)
 
     # ------------------------------------------------------------------
     # Pair table
@@ -650,6 +887,18 @@ class ApiModeTab(QWidget):
             return None
         site1_label = self.site1_combo.currentText().split(" (ID:")[0] or "Site 1"
         site2_label = self.site2_combo.currentText().split(" (ID:")[0] or "Site 2"
+        project1_label = (
+            self.project1_combo.currentText().split(" (ID:")[0] or ""
+        )
+        project2_label = (
+            self.project2_combo.currentText().split(" (ID:")[0] or ""
+        )
+        # Composite labels keep the two sides unambiguous in reports/diffs even
+        # when both projects contain a site of the same name.
+        if project1_label:
+            site1_label = f"{project1_label} / {site1_label}"
+        if project2_label:
+            site2_label = f"{project2_label} / {site2_label}"
         return {
             "mode": "api",
             "pairs": list(self._pairs),

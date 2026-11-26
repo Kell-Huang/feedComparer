@@ -15,6 +15,11 @@ api_downloads/
 
 # Local agent/tooling state
 .workbuddy-ai/
+.workbuddy/
+
+# Local credentials — copy platform_config.example.json to platform_config.json
+# and fill in your real auth_token there. Never commit the real token.
+platform_config.json
 
 # OS / editor
 .DS_Store
