@@ -1,6 +1,6 @@
 # feedComparer
 
-Desktop tool for comparing product feeds between two sources. It downloads
+Desktop tool for comparing feeds between two sources. It downloads
 (or reads from disk) two versions of each feed, aligns them by SKU, and reports
 cell-level differences per column. CSV, Excel (`.xlsx` / `.xls`), XML and ZIP
 archives of those are supported.
