@@ -780,6 +780,21 @@ class MainWindow(QMainWindow):
             writer.writeheader()
             writer.writerows(rows)
 
+    @staticmethod
+    def _write_sku_list(path: Path, skus) -> None:
+        """Stream a single-sided SKU list to CSV, one row at a time.
+
+        A feed can leave hundreds of thousands of SKUs on one side only;
+        materializing them all into a single ``writerows`` list would spike
+        peak memory for no benefit. ``skus`` is already a list produced by the
+        validator (deduplicated, sorted), so we just stream it straight out.
+        """
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["SKU"])
+            for sku in skus:
+                writer.writerow([sku])
+
     def _export_to_zip(self, zip_path: str, results: dict) -> None:
         site1 = results.get("site1_label", "") or ""
         site2 = results.get("site2_label", "") or ""
@@ -863,6 +878,24 @@ class MainWindow(QMainWindow):
                             "Error": r.get("error", ""),
                         }
                     )
+
+                    # Single-sided SKU detail. These are the SKUs that appear on
+                    # one side only; the Files.csv row above only carries their
+                    # *count*, so emit the actual list as a per-pair CSV (one
+                    # file per side) for anyone who needs to reconcile them.
+                    if r.get("status") == "success":
+                        safe = _safe_filename(display_name)
+                        only_1 = r.get("missing_in_file1") or []
+                        only_2 = r.get("missing_in_file2") or []
+                        if only_1:
+                            self._write_sku_list(
+                                tmp / f"Only_Baseline_SKUs_{safe}.csv", only_1
+                            )
+                        if only_2:
+                            self._write_sku_list(
+                                tmp / f"Only_Comparison_SKUs_{safe}.csv", only_2
+                            )
+
                 self._write_csv(
                     tmp / "Files.csv",
                     [

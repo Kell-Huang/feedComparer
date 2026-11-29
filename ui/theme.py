@@ -26,6 +26,7 @@ ICON_PNG_PATH = ASSETS_DIR / "app_icon_256.png"
 
 # Colours applied from Python (table cells, status pills). These mirror values
 # in main.qss; the stylesheet remains authoritative for everything it styles.
+ACCENT = "#2f6fed"
 TEXT_SECONDARY = "#667085"
 SUCCESS = "#0f7b3f"
 WARNING = "#b54708"

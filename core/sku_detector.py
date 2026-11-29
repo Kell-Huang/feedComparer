@@ -262,7 +262,7 @@ class SKUColumnDetector:
                 candidates[col] = (score, label)
         if not candidates:
             self._append_log(
-                f"[{file_name}] ❌ No SKU column detected. Available: {columns[:10]}..."
+                f"[{file_name}] No SKU column detected. Available: {columns[:10]}..."
             )
             return None, 0.0, "Not found", {}
         sorted_candidates = sorted(
@@ -272,17 +272,17 @@ class SKUColumnDetector:
         candidate_str = ", ".join(
             [f"'{c}'({s:.2f}:{l})" for c, (s, l) in sorted_candidates[:5]]
         )
-        self._append_log(f"[{file_name}] 🔍 SKU candidates: {candidate_str}")
+        self._append_log(f"[{file_name}] SKU candidates: {candidate_str}")
         if best_score >= 0.8:
             self._append_log(
-                f"[{file_name}] ✅ Detected: '{best_col}' (score: {best_score:.2f}, {best_label})"
+                f"[{file_name}] Detected: '{best_col}' (score: {best_score:.2f}, {best_label})"
             )
         elif best_score >= 0.5:
             self._append_log(
-                f"[{file_name}] ⚠️ Low confidence: '{best_col}' (score: {best_score:.2f}, {best_label})"
+                f"[{file_name}] Low confidence: '{best_col}' (score: {best_score:.2f}, {best_label})"
             )
         else:
-            self._append_log(f"[{file_name}] ❌ No reliable SKU column found")
+            self._append_log(f"[{file_name}] No reliable SKU column found")
         return best_col, best_score, best_label, dict(sorted_candidates)
 
     def detect_common_sku(
@@ -299,7 +299,7 @@ class SKUColumnDetector:
         confidence = min(score1, score2)
         if col1 != col2:
             self._append_log(
-                f"[{file_name}] ⚠️ Different SKU columns: File1='{col1}', File2='{col2}'"
+                f"[{file_name}] Different SKU columns: File1='{col1}', File2='{col2}'"
             )
         return col1, col2, confidence
 

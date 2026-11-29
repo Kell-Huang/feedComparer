@@ -218,6 +218,20 @@ def test_export_writes_expected_archive_members():
                 assert "Debug_Log.csv" in names, names
                 assert any(n.startswith("Differences_") for n in names), names
 
+                # Single-sided SKU detail: one file per side, header "SKU",
+                # and the body carries the raw (deduplicated) spellings.
+                only_base = [
+                    n for n in names if n.startswith("Only_Baseline_SKUs_")
+                ]
+                only_comp = [
+                    n for n in names if n.startswith("Only_Comparison_SKUs_")
+                ]
+                assert only_base, names
+                assert only_comp, names
+                base_body = zf.read(only_base[0]).decode("utf-8-sig").splitlines()
+                assert base_body[0] == "SKU", base_body[0]
+                assert len(base_body) > 1, "single-sided SKU list must not be empty"
+
                 diff_name = next(n for n in names if n.startswith("Differences_"))
                 header = zf.read(diff_name).decode("utf-8-sig").splitlines()[0]
                 assert header == "sku,column,Baseline,Comparison", header

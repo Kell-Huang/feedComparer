@@ -124,7 +124,7 @@ class FastBatchValidator:
             f"Matching file pairs: {len(self.matching_files)}", filename="SYSTEM"
         )
         for f in self.matching_files:
-            self.logger.debug(f"  📄 {f}", filename="SYSTEM")
+            self.logger.debug(f"  {f}", filename="SYSTEM")
 
     def _find_files(self):
         if self.file_pattern:
@@ -253,14 +253,14 @@ class FastBatchValidator:
     def _resolve_sku_columns(self, df1, df2, filename):
         """Return (sku_col1, sku_col2) or a skip/error result dict."""
         if self.auto_detect_sku:
-            self.logger.detect("🔍 Auto-detecting SKU column...", filename=filename)
+            self.logger.detect("Auto-detecting SKU column...", filename=filename)
             if self.user_sku_column:
                 if (
                     self.user_sku_column in df1.columns
                     and self.user_sku_column in df2.columns
                 ):
                     self.logger.detect(
-                        f"✅ Using user-specified: '{self.user_sku_column}'",
+                        f"Using user-specified: '{self.user_sku_column}'",
                         filename=filename,
                     )
                     return self.user_sku_column, self.user_sku_column, None
@@ -271,7 +271,7 @@ class FastBatchValidator:
             )
             if sku_col1 is None:
                 self.logger.skip(
-                    "⏭️ SKIPPED: No SKU column detected", filename=filename
+                    "SKIPPED: No SKU column detected", filename=filename
                 )
                 return (
                     None,
@@ -284,7 +284,7 @@ class FastBatchValidator:
                 )
             if confidence < 0.7:
                 self.logger.warn(
-                    f"⚠️ Low confidence ({confidence:.2f})", filename=filename
+                    f"Low confidence ({confidence:.2f})", filename=filename
                 )
             return sku_col1, sku_col2, None
 
@@ -321,7 +321,7 @@ class FastBatchValidator:
             missing = [c for c in self.compare_columns if c not in valid_cols]
             if missing:
                 self.logger.warn(
-                    f"⚠️ Requested columns not present in both files: {missing}",
+                    f"Requested columns not present in both files: {missing}",
                     filename=filename,
                 )
         else:
@@ -391,7 +391,7 @@ class FastBatchValidator:
         file1_path = self.folder1 / filename
         file2_path = self.folder2 / filename
         self.logger.info("=" * 70, filename=filename)
-        self.logger.info("📄 START PROCESSING", filename=filename)
+        self.logger.info("START PROCESSING", filename=filename)
         self.logger.info(
             f"  Baseline : {file1_path.name} ({file1_path.suffix.upper()})",
             filename=filename,
@@ -414,8 +414,8 @@ class FastBatchValidator:
             sku_col1, sku_col2, abort = self._resolve_sku_columns(df1, df2, filename)
             if abort is not None:
                 return abort
-            self.logger.match(f"🎯 SKU column File1: '{sku_col1}'", filename=filename)
-            self.logger.match(f"🎯 SKU column File2: '{sku_col2}'", filename=filename)
+            self.logger.match(f"SKU column File1: '{sku_col1}'", filename=filename)
+            self.logger.match(f"SKU column File2: '{sku_col2}'", filename=filename)
 
             df1 = df1.with_columns(
                 pl.col(sku_col1).cast(pl.String, strict=False).alias(sku_col1)
@@ -440,7 +440,7 @@ class FastBatchValidator:
 
             if not common_norm:
                 self.logger.warn(
-                    "⚠️ No common SKUs between the two files",
+                    "No common SKUs between the two files",
                     filename=filename,
                 )
 
@@ -455,7 +455,7 @@ class FastBatchValidator:
             )
             if not valid_cols:
                 self.logger.warn(
-                    "⚠️ No comparable columns; every column was excluded or absent",
+                    "No comparable columns; every column was excluded or absent",
                     filename=filename,
                 )
 
@@ -524,7 +524,7 @@ class FastBatchValidator:
                 "missing_columns": missing_columns,
             }
         except Exception as e:
-            self.logger.error(f"❌ ERROR: {str(e)}", filename=filename)
+            self.logger.error(f"ERROR: {str(e)}", filename=filename)
             self.logger.debug(
                 f"  Traceback: {traceback.format_exc()}", filename=filename
             )
@@ -559,7 +559,7 @@ class FastBatchValidator:
         total = len(self.matching_files)
         completed = 0
         self.logger.info(
-            f"🚀 STARTING VALIDATION: {total} files, {self.max_workers} workers",
+            f"STARTING VALIDATION: {total} files, {self.max_workers} workers",
             filename="SYSTEM",
         )
         all_results = {

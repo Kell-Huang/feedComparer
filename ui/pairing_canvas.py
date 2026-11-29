@@ -113,6 +113,8 @@ class PairingCanvas(QWidget):
         self._elide_cache: dict = {}
         self._port_shapes: dict = {}
         self._link_positions: dict = {}
+        self._port_positions_left: dict = {}
+        self._port_positions_right: dict = {}
         self._growing: List[_Pending] = []
         self._fading: List[_Pending] = []
         self._pulses: List[_Pending] = []
@@ -403,6 +405,14 @@ class PairingCanvas(QWidget):
         self._link_positions = {
             link: position for position, link in enumerate(self._links)
         }
+        # Port -> link position maps let _port_dot_colour resolve in O(1)
+        # instead of scanning every link per chip (O(chips x links)).
+        self._port_positions_left = {
+            link[0]: position for position, link in enumerate(self._links)
+        }
+        self._port_positions_right = {
+            link[1]: position for position, link in enumerate(self._links)
+        }
 
         border_pen = QPen(QColor(BORDER), 1)
         border_strong_pen = QPen(QColor(BORDER_STRONG), 1)
@@ -558,12 +568,14 @@ class PairingCanvas(QWidget):
         return LINK_STATE_COLORS.get(state, LINK)
 
     def _port_dot_colour(self, index: int, side: str) -> str:
-        for position, link in enumerate(self._links):
-            if (link[0] if side == "left" else link[1]) != index:
-                continue
-            state = self._status.get(position, ("", 0.0))[0]
-            return LINK_STATE_COLORS.get(state, ACCENT)
-        return ACCENT
+        positions = (
+            self._port_positions_left if side == "left" else self._port_positions_right
+        )
+        position = positions.get(index)
+        if position is None:
+            return ACCENT
+        state = self._status.get(position, ("", 0.0))[0]
+        return LINK_STATE_COLORS.get(state, ACCENT)
 
     # ------------------------------------------------------------------
     # Interaction

@@ -22,11 +22,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.progress import PAIR_CANCELLED, PAIR_DONE, PAIR_DOWNLOADING, PAIR_FAILED
+from .theme import SUCCESS, DANGER, TEXT_SECONDARY, ACCENT
 
-_COLOR_PENDING = QColor("#8c8c8c")
-_COLOR_ACTIVE = QColor("#1677ff")
-_COLOR_DONE = QColor("#52c41a")
-_COLOR_FAILED = QColor("#cf1322")
+# Status colours mirror styles/main.qss via ui/theme.py so a pair shows the
+# same colour in the pairing table and on the pairing canvas.
+_COLOR_PENDING = QColor(TEXT_SECONDARY)
+_COLOR_ACTIVE = QColor(ACCENT)
+_COLOR_DONE = QColor(SUCCESS)
+_COLOR_FAILED = QColor(DANGER)
 
 MAX_ERROR_CHARS = 28
 
