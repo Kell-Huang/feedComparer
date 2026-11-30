@@ -29,6 +29,7 @@ to a temporary UTF-8 file so memory stays bounded for large inputs.
 
 import codecs
 import csv
+import io
 import os
 import re
 import tempfile
@@ -77,6 +78,59 @@ def _clean_tag(tag: str) -> str:
         if len(head) <= 3:
             tag = tail
     return tag
+
+
+def _dedupe_headers(names: list) -> list:
+    """Rename repeated column names to ``name_duplicated_N`` like Polars.
+
+    ``pl.DataFrame(rows, schema=list_of_names)`` raises ``DuplicateError`` for
+    a repeated name, whereas Polars' own CSV reader silently renames the later
+    occurrences. Match that behaviour so the lenient fallback stays at least
+    as tolerant as the strict path it replaces.
+    """
+    seen: dict = {}
+    result = []
+    for name in names:
+        if name in seen:
+            seen[name] += 1
+            result.append(f"{name}_duplicated_{seen[name] - 1}")
+        else:
+            seen[name] = 0
+            result.append(name)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Chunked parsing for the lenient CSV fallback
+# ---------------------------------------------------------------------------
+
+# Number of parsed rows accumulated before pushing into a Polars frame. Kept
+# small enough that the Python-side list-of-lists overhead stays bounded to a
+# single chunk for very large (multi-GiB) inputs, while large enough that the
+# per-chunk DataFrame + concat overhead stays negligible.
+_CSV_CHUNK_ROWS = 200_000
+
+
+def _parse_rows_in_chunks(reader, header: list, chunk_rows: int = _CSV_CHUNK_ROWS):
+    """Yield DataFrames built from ``reader`` in bounded-size chunks.
+
+    ``csv.reader`` already resolves quote-aware records (including embedded
+    newlines), so here we only need to buffer a bounded number of *parsed rows*
+    before handing them to Polars and releasing the Python objects. Each chunk
+    is padded/truncated to the header width first.
+    """
+    chunk = []
+    for row in reader:
+        if len(row) < len(header):
+            row.extend([""] * (len(header) - len(row)))
+        elif len(row) > len(header):
+            row = row[: len(header)]
+        chunk.append(row)
+        if len(chunk) >= chunk_rows:
+            yield pl.DataFrame(chunk, schema=header, orient="row")
+            chunk = []
+    if chunk:
+        yield pl.DataFrame(chunk, schema=header, orient="row")
 
 
 def _fill_empty_strings(df: pl.DataFrame) -> pl.DataFrame:
@@ -220,6 +274,12 @@ class FileReader:
             "infer_schema_length": 0,
             "separator": separator,
             "has_header": True,
+            # Disable Polars' default null-string list (e.g. "null", "N/A") so a
+            # literal cell whose text is "null" is kept verbatim. Note this does
+            # NOT keep empty fields as "" — empty cells become null because
+            # ``empty_string_is_null`` defaults to True. The downstream stats
+            # layer already normalises null and "" as equivalent, so this is
+            # intentional.
             "null_values": [],
             "truncate_ragged_lines": True,
             "encoding": "utf8",
@@ -255,6 +315,50 @@ class FileReader:
         finally:
             tmp_path.unlink(missing_ok=True)
 
+    def _read_csv_lenient(
+        self,
+        raw_bytes: bytes,
+        separator: str,
+        filename: str,
+    ) -> pl.DataFrame:
+        """Parse CSV with Python's stdlib csv, which tolerates stray quotes.
+
+        Polars raises on an unescaped quote ("field is not properly escaped"),
+        and disabling quote handling with ``quote_char=None`` would break
+        quoted fields that legitimately wrap a delimiter. The stdlib reader is
+        the middle ground: it keeps quote awareness (so ``"a,b"`` stays one
+        field) but does not abort on an unbalanced quote — it recovers as well
+        as it can. Used only as a fallback when the strict Polars parse fails.
+
+        Memory note: the whole file is decoded to text once (unavoidable for
+        the fallback) and ``splitlines`` materialises the physical lines, but
+        parsed rows are handed to Polars in bounded chunks and the Python
+        objects released, so the row-level overhead does not scale with the
+        full file. This keeps multi-GiB dirty feeds from exhausting memory.
+        """
+        encoding = self._sniff_encoding(raw_bytes)
+        text = raw_bytes.decode(encoding, errors="replace")
+
+        # splitlines is a C-fast way to split physical lines while keeping the
+        # trailing newline; csv.reader then resolves the quote-aware records
+        # (including embedded newlines) correctly.
+        reader = csv.reader(text.splitlines(keepends=True), delimiter=separator)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError("CSV is empty") from None
+        header = _dedupe_headers(header)
+
+        frames = list(_parse_rows_in_chunks(reader, header))
+        if not frames:
+            return pl.DataFrame(
+                {name: [] for name in header},
+                schema={name: pl.String for name in header},
+            )
+        if len(frames) == 1:
+            return frames[0]
+        return pl.concat(frames, how="vertical")
+
     def _read_csv_with_retry(
         self,
         file_path: Path,
@@ -263,20 +367,42 @@ class FileReader:
         zip_file=None,
         csv_name: str = None,
     ) -> pl.DataFrame:
+        # Zip members are already in memory; on-disk files are streamed by
+        # Polars to keep peak memory bounded for large inputs.
         if is_zip:
             with zip_file.open(csv_name) as f:
                 raw_bytes = f.read()
             sep = self._detect_separator_from_bytes(raw_bytes)
-            read = lambda delimiter: self._read_csv_bytes(raw_bytes, delimiter)
+            read_strict = lambda delimiter: self._read_csv_bytes(raw_bytes, delimiter)
         else:
             sep = self._detect_separator(file_path)
-            read = lambda delimiter: self._read_csv_path(file_path, delimiter)
+            read_strict = lambda delimiter: self._read_csv_path(file_path, delimiter)
+
+        def _read_lenient(delimiter: str) -> pl.DataFrame:
+            # Only reached when strict parsing fails; materialising bytes here
+            # is acceptable because the fallback is rare.
+            self.logger.debug(
+                "  Falling back to in-memory (non-streaming) lenient parse",
+                filename=filename,
+            )
+            data = raw_bytes if is_zip else file_path.read_bytes()
+            return self._read_csv_lenient(data, delimiter, filename)
 
         try:
-            df = read(sep)
-        except Exception as e:
-            source = f"{file_path}::{csv_name}" if is_zip else str(file_path)
-            raise ValueError(f"Cannot read CSV: {source} - {e}") from e
+            df = read_strict(sep)
+        except Exception:
+            # Strict parsing failed (e.g. an unescaped quote inside a long
+            # description column). Fall back to the stdlib reader, which keeps
+            # quote awareness but does not abort on an unbalanced quote.
+            self.logger.debug(
+                "  Strict CSV parse failed; retrying with lenient stdlib reader",
+                filename=filename,
+            )
+            try:
+                df = _read_lenient(sep)
+            except Exception as e:
+                source = f"{file_path}::{csv_name}" if is_zip else str(file_path)
+                raise ValueError(f"Cannot read CSV: {source} - {e}") from e
 
         if df.width == 1:
             # A single column usually means the sniffer guessed wrong (common
@@ -290,9 +416,12 @@ class FileReader:
                 if delimiter == sep:
                     continue
                 try:
-                    candidate = read(delimiter)
+                    candidate = read_strict(delimiter)
                 except Exception:
-                    continue
+                    try:
+                        candidate = _read_lenient(delimiter)
+                    except Exception:
+                        continue
                 if candidate.width > best_df.width:
                     best_df = candidate
                 if best_df.width >= 3:

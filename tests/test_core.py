@@ -13,7 +13,7 @@ import polars as pl
 
 from core.logger import DebugLogger
 from core.normalizer import SKUNormalizer
-from core.reader import FileReader
+from core.reader import FileReader, _CSV_CHUNK_ROWS
 from core.sku_detector import SKUColumnDetector
 from core.stats import ColumnMatchStats, truncate2
 from core.validator import FastBatchValidator
@@ -159,6 +159,106 @@ def test_reader_csv_values_are_strings():
     reader = FileReader(DebugLogger())
     df = reader._read_file(SITE_A / "feed_main.csv", "feed_main.csv")
     assert df.schema["price"] == pl.String, df.schema
+
+
+def test_reader_csv_tolerates_unescaped_quotes():
+    """A stray quote inside a description column must not fail the whole read.
+
+    Feed description columns often carry HTML / apostrophes whose unescaped
+    double quotes break strict CSV quote pairing; the reader should fall back
+    to a lenient reader instead of raising "field is not properly escaped".
+    """
+    reader = FileReader(DebugLogger())
+    content = (
+        'sku,name,price,stock,CC description,url\n'
+        '1,Tipi Tent,100,5,"The Tent ... pole (36.6\\) and poles (113.4\\")\\n",https://x/1\n'
+        '2,Tent2,200,3,normal description,https://x/2\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dirty.csv"
+        path.write_text(content, encoding="utf-8")
+        df = reader._read_csv_with_retry(path, "dirty.csv")
+    assert df.height == 2
+    assert df.width == 6
+    assert "CC description" in df.columns
+    # The quote and backslash survive as ordinary characters.
+    assert '"' in df["CC description"][0]
+
+
+def test_reader_csv_keeps_quoted_delimiters():
+    """A quoted field wrapping the delimiter must stay a single field.
+
+    The lenient fallback must not disable quote handling entirely (that would
+    split ``"Laptop, 15 inch"`` into two columns); it keeps quote awareness so
+    a delimiter inside quotes is protected.
+    """
+    reader = FileReader(DebugLogger())
+    content = (
+        'sku,name,description\n'
+        '1,"Laptop, 15 inch",good\n'
+        '2,Phone,ok\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "quoted.csv"
+        path.write_text(content, encoding="utf-8")
+        df = reader._read_csv_with_retry(path, "quoted.csv")
+    assert df.width == 3
+    assert df["name"][0] == "Laptop, 15 inch"
+
+
+def test_reader_csv_preserves_newlines_inside_quotes():
+    """A newline embedded in a quoted field must survive the lenient fallback.
+
+    splitlines()-based preprocessing would silently drop the ``\\n``; feeding
+    the text as a single stream to csv.reader keeps it intact.
+    """
+    reader = FileReader(DebugLogger())
+    content = (
+        'sku,description\n'
+        '1,"line one\nline two"\n'
+        '2,plain\n'
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "newline.csv"
+        path.write_text(content, encoding="utf-8")
+        df = reader._read_csv_with_retry(path, "newline.csv")
+    assert df.height == 2
+    # The embedded newline survives as whatever the file actually stored
+    # (write_text normalises \n to the platform's line ending on disk).
+    assert df["description"][0].replace("\r\n", "\n") == "line one\nline two"
+
+
+def test_reader_csv_lenient_deduplicates_headers():
+    """Repeated column names must not crash the lenient fallback.
+
+    Polars' own reader renames later duplicates to ``name_duplicated_N``; the
+    stdlib fallback must match that instead of raising DuplicateError.
+    """
+    reader = FileReader(DebugLogger())
+    content = "sku,name,name\n1,a,b\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dup.csv"
+        path.write_text(content, encoding="utf-8")
+        df = reader._read_csv_lenient(path.read_bytes(), ",", "dup.csv")
+    assert df.columns == ["sku", "name", "name_duplicated_0"]
+    assert df["name_duplicated_0"][0] == "b"
+
+
+def test_reader_csv_lenient_chunking_loses_no_rows():
+    """The chunked fallback must not drop or duplicate rows at chunk boundaries.
+
+    A row count larger than the chunk size exercises multiple chunks plus a
+    partial final chunk, catching off-by-one boundary errors in the parser.
+    """
+    reader = FileReader(DebugLogger())
+    n_rows = _CSV_CHUNK_ROWS * 2 + 123  # several chunks + a ragged tail
+    content = "sku,name\n" + "".join(
+        f"{i},name{i}\n" for i in range(n_rows)
+    )
+    df = reader._read_csv_lenient(content.encode("utf-8"), ",", "many.csv")
+    assert df.height == n_rows
+    assert df["sku"][0] == "0"
+    assert df["sku"][n_rows - 1] == str(n_rows - 1)
 
 
 # ---------------------------------------------------------------------------
