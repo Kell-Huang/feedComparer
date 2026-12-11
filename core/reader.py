@@ -25,6 +25,17 @@ encoding from a 1 MB prefix with an incremental decoder (which tolerates a
 multi-byte character split across the sample boundary), pass UTF-8 files
 straight to Polars so it can stream them, and stream-transcode anything else
 to a temporary UTF-8 file so memory stays bounded for large inputs.
+
+Memory policy
+-------------
+Reading a CSV with Polars costs about 3x the file size at peak: the reader
+holds the file and then builds the frame. That is fine for a normal feed and
+hopeless for a multi-GiB one. ``open_source`` therefore returns a
+*column source* rather than a frame, and files above a size threshold are
+staged to Parquet parts first — parsed once in bounded chunks, then read back
+one column group at a time. The thresholds and their trade-offs are documented
+next to ``_STAGE_THRESHOLD_BYTES``. Files below the threshold take exactly the
+old path, so a normal run is unaffected.
 """
 
 import codecs
@@ -32,6 +43,7 @@ import csv
 import io
 import os
 import re
+import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -39,6 +51,7 @@ from pathlib import Path
 
 import polars as pl
 
+from .columns import ColumnSource, FrameSource, ParquetSource
 from .logger import DebugLogger
 
 SUPPORTED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".xml", ".zip"}
@@ -65,6 +78,44 @@ _XML_CLEAN_RE = re.compile(
 )
 
 _REPEATING_TAGS = ("item", "product", "offer", "record", "row", "entry")
+
+# ---------------------------------------------------------------------------
+# Staging thresholds
+# ---------------------------------------------------------------------------
+#
+# Staging trades disk and one extra parse for a peak that no longer scales with
+# the file. It is only worth paying when the in-memory path would actually be
+# expensive, so the decision is made from the file size on disk:
+#
+#   <= _STAGE_THRESHOLD_BYTES      read straight into memory, exactly as before
+#   >  _STAGE_THRESHOLD_BYTES      stage to Parquet, compare by column group
+#
+# Within the staged path there is a second split. The Polars reader is roughly
+# 30x faster than the stdlib one but needs the whole file in memory while it
+# parses (a 196 MB CSV peaks at 615 MB just to read), so it is used only up to
+# _POLARS_STAGE_LIMIT. Above that the stdlib reader streams, which keeps the
+# peak flat (~360 MB measured on both 196 MB and 385 MB inputs) at ~37s/GB.
+_STAGE_THRESHOLD_BYTES = 128 * 1024 * 1024
+_POLARS_STAGE_LIMIT = 256 * 1024 * 1024
+# XML amplifies far more than CSV during the in-memory parse (raw bytes ->
+# decoded text -> element tree -> list of dicts -> frame, ~11x measured), so
+# the point where staging pays off arrives much earlier.
+_XML_STAGE_THRESHOLD_BYTES = 32 * 1024 * 1024
+
+# Rows per staged part. Bounds the Python-side buffers during a streaming
+# parse; small enough that a multi-GiB feed never holds more than one chunk.
+_STAGE_CHUNK_ROWS = 200_000
+_XML_STAGE_CHUNK_ROWS = 50_000
+# Cleared rows per container before ElementTree drops the processed siblings.
+_XML_CLEAR_EVERY = 2_000
+
+
+class _XmlFallback(Exception):
+    """Raised when the streaming XML path cannot represent a document.
+
+    Only used to hand control back to the in-memory parser; never escapes
+    :meth:`FileReader.open_source`.
+    """
 
 
 def _clean_tag(tag: str) -> str:
@@ -146,13 +197,54 @@ def _fill_empty_strings(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 
-def _element_records(root) -> list:
-    """Flatten repeating child elements under ``root`` into record dicts.
+def _csv_frames(stream, separator: str, chunk_rows: int):
+    """Read one CSV header and return ``(header, chunk iterator)``.
+
+    ``stream`` is any text iterator: a file opened with ``newline=""`` or an
+    ``io.StringIO``. ``csv.reader`` resolves quote-aware records from it,
+    including newlines embedded in a quoted field, so the caller only has to
+    consume bounded chunks.
+    """
+    reader = csv.reader(stream, delimiter=separator)
+    try:
+        header = _dedupe_headers(next(reader))
+    except StopIteration:
+        raise ValueError("CSV is empty") from None
+    return header, _parse_rows_in_chunks(reader, header, chunk_rows)
+
+
+def _empty_frame(header: list) -> pl.DataFrame:
+    """A zero-row frame carrying the CSV's column names and String schema."""
+    return pl.DataFrame(
+        {name: [] for name in header},
+        schema={name: pl.String for name in header},
+    )
+
+
+def _record_from_element(item) -> dict:
+    """Flatten one repeating element into a record dict.
 
     Nested elements are flattened as ``parent_child``. Attributes are kept
     with an ``@`` prefix. Namespace URIs and prefixes are stripped so that
     ``g:id`` and ``{http://...}id`` both become ``id``.
     """
+    record = {}
+    for child in item:
+        child_tag = _clean_tag(child.tag)
+        grandchildren = list(child)
+        if grandchildren:
+            for subchild in grandchildren:
+                key = f"{child_tag}_{_clean_tag(subchild.tag)}"
+                record[key] = (subchild.text or "").strip()
+        else:
+            record[child_tag] = (child.text or "").strip()
+    for key, val in item.attrib.items():
+        record[f"@{_clean_tag(key)}"] = val
+    return record
+
+
+def _element_records(root) -> list:
+    """Flatten repeating child elements under ``root`` into record dicts."""
     items = []
     for tag in _REPEATING_TAGS:
         items = root.findall(f".//{tag}")
@@ -163,22 +255,89 @@ def _element_records(root) -> list:
     if not items:
         items = list(root)
 
-    records = []
-    for item in items:
-        record = {}
-        for child in item:
-            child_tag = _clean_tag(child.tag)
-            grandchildren = list(child)
-            if grandchildren:
-                for subchild in grandchildren:
-                    key = f"{child_tag}_{_clean_tag(subchild.tag)}"
-                    record[key] = (subchild.text or "").strip()
+    return [_record_from_element(item) for item in items]
+
+
+def _iter_xml_records(stream):
+    """Yield record dicts from a binary XML stream, one element at a time.
+
+    The in-memory parser decodes the whole file, builds a full element tree,
+    turns it into a list of dicts and finally a frame: four copies of the feed
+    alive at once, ~11x the raw size. This walks the document instead and
+    hands each completed repeating element to the caller as soon as it closes,
+    clearing it behind itself, so the tree never grows past a few hundred
+    elements.
+
+    Layout detection mirrors :func:`_element_records`: the first element whose
+    tag is one of ``_REPEATING_TAGS`` wins; failing that, direct children of
+    the root are the rows. A document that mixes both shapes (a wrapper *and*
+    row elements directly under the root) cannot be classified until the end,
+    so it raises :class:`_XmlFallback` and the caller uses the in-memory
+    parser instead of guessing.
+    """
+    stack = []
+    mode = None  # None until the layout is known, then "repeating" / "root"
+    target_tag = None
+    container = None
+    root_records = []
+    since_clear = 0
+
+    for event, elem in ET.iterparse(stream, events=("start", "end")):
+        if event == "start":
+            stack.append(elem)
+            continue
+
+        stack.pop()
+        tag = _clean_tag(elem.tag)
+        parent = stack[-1] if stack else None
+
+        if mode == "repeating":
+            if tag == target_tag:
+                yield _record_from_element(elem)
+                elem.clear()
+                since_clear += 1
+                if container is not None and since_clear >= _XML_CLEAR_EVERY:
+                    # Drop the siblings already yielded: the parser appends
+                    # later rows to this same container, so clearing its child
+                    # list frees the old ones without disturbing the walk.
+                    container.clear()
+                    since_clear = 0
+            continue
+
+        if mode == "root":
+            if tag == target_tag:
+                yield _record_from_element(elem)
+                elem.clear()
+                since_clear += 1
+                if container is not None and since_clear >= _XML_CLEAR_EVERY:
+                    container.clear()
+                    since_clear = 0
+            continue
+
+        if tag in _REPEATING_TAGS:
+            mode, target_tag, container = "repeating", tag, parent
+            root_records = []
+            yield _record_from_element(elem)
+            elem.clear()
+        elif len(stack) == 1:
+            # A direct child of the document root, with no repeating tag seen
+            # anywhere yet. A leaf is a row; a wrapper is held back in case the
+            # whole document turns out to be ``list(root)``.
+            if len(elem):
+                root_records.append(_record_from_element(elem))
+                elem.clear()
             else:
-                record[child_tag] = (child.text or "").strip()
-        for key, val in item.attrib.items():
-            record[f"@{_clean_tag(key)}"] = val
-        records.append(record)
-    return records
+                if root_records:
+                    # Wrapper *and* row elements directly under the root: the
+                    # two candidate layouts disagree, so stop and let the
+                    # in-memory parser decide.
+                    raise _XmlFallback("mixed root layout")
+                mode, target_tag, container = "root", tag, parent
+                yield _record_from_element(elem)
+                elem.clear()
+
+    for record in root_records:
+        yield record
 
 
 class FileReader:
@@ -321,7 +480,7 @@ class FileReader:
         separator: str,
         filename: str,
     ) -> pl.DataFrame:
-        """Parse CSV with Python's stdlib csv, which tolerates stray quotes.
+        """Parse in-memory CSV with Python's stdlib csv, tolerating bad quotes.
 
         Polars raises on an unescaped quote ("field is not properly escaped"),
         and disabling quote handling with ``quote_char=None`` would break
@@ -330,34 +489,57 @@ class FileReader:
         field) but does not abort on an unbalanced quote — it recovers as well
         as it can. Used only as a fallback when the strict Polars parse fails.
 
-        Memory note: the whole file is decoded to text once (unavoidable for
-        the fallback) and ``splitlines`` materialises the physical lines, but
-        parsed rows are handed to Polars in bounded chunks and the Python
-        objects released, so the row-level overhead does not scale with the
-        full file. This keeps multi-GiB dirty feeds from exhausting memory.
+        This byte-based variant serves ZIP members, whose payload is already
+        in memory. Callers reading from disk should use
+        :meth:`_read_csv_lenient_path`, which never materialises the file.
         """
         encoding = self._sniff_encoding(raw_bytes)
         text = raw_bytes.decode(encoding, errors="replace")
+        return self._concat_csv(
+            io.StringIO(text),
+            separator,
+            # splitlines keeps this path byte-identical to the previous
+            # behaviour, including lone-CR line endings.
+            split_lines=True,
+        )
 
-        # splitlines is a C-fast way to split physical lines while keeping the
-        # trailing newline; csv.reader then resolves the quote-aware records
-        # (including embedded newlines) correctly.
-        reader = csv.reader(text.splitlines(keepends=True), delimiter=separator)
-        try:
-            header = next(reader)
-        except StopIteration:
-            raise ValueError("CSV is empty") from None
-        header = _dedupe_headers(header)
+    def _read_csv_lenient_path(
+        self,
+        file_path: Path,
+        separator: str,
+        filename: str,
+    ) -> pl.DataFrame:
+        """Lenient parse of a file on disk, decoded incrementally.
 
-        frames = list(_parse_rows_in_chunks(reader, header))
-        if not frames:
-            return pl.DataFrame(
-                {name: [] for name in header},
-                schema={name: pl.String for name in header},
-            )
-        if len(frames) == 1:
-            return frames[0]
-        return pl.concat(frames, how="vertical")
+        The previous implementation read the whole file into ``bytes``, decoded
+        all of it into one ``str`` and then split it into a list of lines —
+        three full copies of the feed before a single row was parsed. Opening
+        the file as text and letting ``csv.reader`` pull lines from it keeps
+        one buffer of the file alive instead of three.
+        """
+        encoding = self._detect_encoding(file_path)
+        with open(
+            file_path, "r", encoding=encoding, errors="replace", newline=""
+        ) as stream:
+            return self._concat_csv(stream, separator)
+
+    @staticmethod
+    def _concat_csv(stream, separator: str, split_lines: bool = False):
+        """Concatenate a chunked lenient parse into one frame.
+
+        ``split_lines`` reproduces the historical ``str.splitlines`` split for
+        byte payloads. File handles are iterated directly: opening with
+        ``newline=""`` gives universal-newline splitting without translating
+        the endings, which is what the ``csv`` module expects.
+        """
+        source = stream.read().splitlines(keepends=True) if split_lines else stream
+        header, frames = _csv_frames(source, separator, _CSV_CHUNK_ROWS)
+        collected = list(frames)
+        if not collected:
+            return _empty_frame(header)
+        if len(collected) == 1:
+            return collected[0]
+        return pl.concat(collected, how="vertical")
 
     def _read_csv_with_retry(
         self,
@@ -379,14 +561,19 @@ class FileReader:
             read_strict = lambda delimiter: self._read_csv_path(file_path, delimiter)
 
         def _read_lenient(delimiter: str) -> pl.DataFrame:
-            # Only reached when strict parsing fails; materialising bytes here
-            # is acceptable because the fallback is rare.
+            # Only reached when strict parsing fails; the fallback re-reads the
+            # file with the stdlib parser instead of holding the bytes twice.
+            if is_zip:
+                self.logger.debug(
+                    "  Falling back to lenient parse of the ZIP member",
+                    filename=filename,
+                )
+                return self._read_csv_lenient(raw_bytes, delimiter, filename)
             self.logger.debug(
-                "  Falling back to in-memory (non-streaming) lenient parse",
+                "  Falling back to the streaming lenient parse",
                 filename=filename,
             )
-            data = raw_bytes if is_zip else file_path.read_bytes()
-            return self._read_csv_lenient(data, delimiter, filename)
+            return self._read_csv_lenient_path(file_path, delimiter, filename)
 
         try:
             df = read_strict(sep)
@@ -560,6 +747,211 @@ class FileReader:
         except Exception as e:
             raise ValueError(f"Cannot read Excel member inside ZIP: {e}") from e
         return _fill_empty_strings(df)
+
+    # ------------------------------------------------------------------
+    # Staging
+    # ------------------------------------------------------------------
+
+    def should_stage(self, file_path) -> bool:
+        """Whether this file is big enough that staging pays for itself.
+
+        Only CSV and XML can be staged; Excel and ZIP members are parsed into
+        a frame in one go by their libraries, so writing them out again would
+        add a copy without removing one.
+        """
+        path = Path(file_path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return False
+        suffix = path.suffix.lower()
+        if suffix == ".csv":
+            return size > _STAGE_THRESHOLD_BYTES
+        if suffix == ".xml":
+            return size > _XML_STAGE_THRESHOLD_BYTES
+        return False
+
+    def open_source(self, file_path, filename=None, low_memory=None) -> ColumnSource:
+        """Open a file as a column-addressable source.
+
+        ``low_memory`` forces the staged path on or off; ``None`` decides from
+        the file size (see :meth:`should_stage`). A file that is not staged is
+        read exactly as before and wrapped in a :class:`FrameSource`.
+        """
+        path = Path(file_path)
+        filename = filename or path.name
+        if low_memory is None:
+            low_memory = self.should_stage(path)
+        if low_memory:
+            staged = self._try_stage(path, filename)
+            if staged is not None:
+                return staged
+        return FrameSource(self._read_file(path, filename))
+
+    def _try_stage(self, path: Path, filename: str):
+        """Stage ``path`` into Parquet parts, or return None to fall back."""
+        suffix = path.suffix.lower()
+        if suffix not in {".csv", ".xml"}:
+            return None
+
+        workdir = Path(tempfile.mkdtemp(prefix="feed_stage_"))
+        try:
+            if suffix == ".csv":
+                parts = self._stage_csv(path, filename, workdir)
+            else:
+                parts = self._stage_xml(path, filename, workdir)
+            if not parts:
+                shutil.rmtree(workdir, ignore_errors=True)
+                return None
+        except Exception:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+
+        self.logger.debug(
+            f"  Staged to {len(parts)} Parquet part(s) for column-wise reads",
+            filename=filename,
+        )
+        return ParquetSource(parts, workdir)
+
+    def _stage_csv(self, path: Path, filename: str, workdir: Path) -> list:
+        """Write a CSV to Parquet parts, choosing the cheapest safe parser."""
+        if path.stat().st_size <= _POLARS_STAGE_LIMIT:
+            # The Polars reader needs the whole file in memory while parsing
+            # (about 3x the file size at peak) but is far faster than the
+            # stdlib one, so it is the better trade while that peak is small.
+            self.logger.debug(
+                "  Staging with the Polars reader", filename=filename
+            )
+            df = self._read_csv_with_retry(path, filename)
+            part = workdir / "part_00000.parquet"
+            df.write_parquet(part)
+            return [part]
+
+        self.logger.debug(
+            "  Staging with the streaming reader (bounded memory)",
+            filename=filename,
+        )
+        return self._stage_csv_stream(path, filename, workdir)
+
+    def _stage_csv_stream(self, path: Path, filename: str, workdir: Path) -> list:
+        """Stream-parse a CSV into Parquet parts without holding the file.
+
+        Each chunk is parsed, written, and dropped, so the peak is one chunk
+        regardless of how large the input is. This is the path that makes a
+        multi-GiB feed comparable on a normal machine, at roughly 37s/GB.
+        """
+        encoding = self._detect_encoding(path)
+        separator = self._resolve_separator(path, encoding)
+        parts = []
+        with open(path, "r", encoding=encoding, errors="replace", newline="") as f:
+            header, frames = _csv_frames(f, separator, _STAGE_CHUNK_ROWS)
+            for frame in frames:
+                part = workdir / f"part_{len(parts):05d}.parquet"
+                frame.write_parquet(part)
+                parts.append(part)
+        if not parts:
+            part = workdir / "part_00000.parquet"
+            _empty_frame(header).write_parquet(part)
+            parts.append(part)
+        return parts
+
+    @staticmethod
+    def _header_width(path: Path, encoding: str, separator: str) -> int:
+        """Column count of the first line, without parsing the file."""
+        try:
+            with open(path, "r", encoding=encoding, errors="replace", newline="") as f:
+                first = f.readline()
+        except OSError:
+            return 0
+        if not first:
+            return 0
+        try:
+            return len(next(csv.reader([first], delimiter=separator)))
+        except (csv.Error, StopIteration):
+            return 0
+
+    def _resolve_separator(self, path: Path, encoding: str) -> str:
+        """Sniff the delimiter, retrying when it yields a single column.
+
+        A one-column header almost always means the sniffer guessed wrong.
+        Checking the header alone costs one line, where re-parsing the whole
+        file per candidate would cost a full pass each.
+        """
+        separator = self._detect_separator(path)
+        best, best_width = separator, self._header_width(path, encoding, separator)
+        if best_width > 1:
+            return separator
+        for candidate in _DELIMITER_CANDIDATES:
+            if candidate == separator:
+                continue
+            width = self._header_width(path, encoding, candidate)
+            if width > best_width:
+                best, best_width = candidate, width
+            if best_width >= 3:
+                break
+        return best
+
+    def _stage_xml(self, path: Path, filename: str, workdir: Path) -> list:
+        """Stream an XML feed into Parquet parts.
+
+        Two passes: the first collects the column names, because every part
+        must be written with the same schema for them to be read back as one
+        table. A document the streaming walk cannot classify, or one that is
+        not well-formed, returns ``None`` so the caller falls back to the
+        in-memory parser (which also has the ``lxml`` recovery path).
+        """
+        try:
+            columns = self._xml_columns(path)
+        except (_XmlFallback, ET.ParseError):
+            self.logger.debug(
+                "  Streaming XML parse unavailable; using the in-memory parser",
+                filename=filename,
+            )
+            return None
+        if not columns:
+            # Degenerate document (nothing but empty repeating elements). Let
+            # the in-memory parser produce whatever it produces today rather
+            # than inventing a new outcome here.
+            return None
+
+        parts = []
+        buffer = []
+        with open(path, "rb") as f:
+            for record in _iter_xml_records(f):
+                buffer.append(record)
+                if len(buffer) >= _XML_STAGE_CHUNK_ROWS:
+                    parts.append(self._write_xml_part(buffer, columns, workdir, len(parts)))
+                    buffer = []
+        if buffer:
+            parts.append(self._write_xml_part(buffer, columns, workdir, len(parts)))
+        if not parts:
+            return None
+
+        self.logger.debug(
+            f"  Streamed XML: {len(parts)} part(s), {len(columns)} cols",
+            filename=filename,
+        )
+        return parts
+
+    def _xml_columns(self, path: Path) -> list:
+        """Column names in first-seen order, matching ``from_dicts``."""
+        columns, seen = [], set()
+        with open(path, "rb") as f:
+            for record in _iter_xml_records(f):
+                for key in record:
+                    if key not in seen:
+                        seen.add(key)
+                        columns.append(key)
+        return columns
+
+    @staticmethod
+    def _write_xml_part(records, columns, workdir: Path, index: int) -> Path:
+        """One Parquet part, every column String, missing keys as ""."""
+        data = {name: [r.get(name, "") for r in records] for name in columns}
+        frame = pl.DataFrame(data, schema={name: pl.String for name in columns})
+        part = workdir / f"part_{index:05d}.parquet"
+        frame.write_parquet(part)
+        return part
 
     # ------------------------------------------------------------------
     # Column discovery

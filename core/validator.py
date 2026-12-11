@@ -9,10 +9,17 @@ Cancellation: ``validate_all_parallel`` accepts an optional ``cancel_event``
 results from in-flight futures. Currently running pair validations complete
 for consistency, but no new pairs are started.
 
-Memory: DataFrames are released as soon as a pair is scored. There is no
-explicit ``gc.collect()`` in the hot loop — reference counting already frees
-the frames, and forcing a full generational collection per file serialises
-the worker pool and dominated runtime on large batches.
+Memory: a pair is never compared as two whole frames. The files are opened as
+column sources (``core.columns``), the key column alone drives alignment, and
+columns are compared in groups sized to a byte budget, so the working set is
+one group rather than a feed. Large CSV and XML inputs are staged to Parquet
+first (see ``FileReader.open_source``), which is what keeps the peak of a
+multi-GiB pair from scaling with its size. ``low_memory=None`` picks the path
+from the file size; ``True``/``False`` force it.
+
+There is no explicit ``gc.collect()`` in the hot loop — reference counting
+already frees each group, and forcing a full generational collection per file
+serialises the worker pool and dominated runtime on large batches.
 """
 
 import hashlib
@@ -34,6 +41,14 @@ from .reader import SUPPORTED_EXTENSIONS, FileReader
 from .sku_detector import SKUColumnDetector
 from .stats import ColumnMatchStats, truncate2
 
+# Column groups are sized from a byte budget rather than a column count: the
+# same 16 columns are nothing on a 10k-row feed and half a gigabyte on a
+# 10M-row one. 24 bytes per cell approximates a Polars string view plus the
+# average short feed value. There is no upper column cap on purpose — a feed
+# that fits the budget stays a single group, which is exactly the old shape.
+_GROUP_TARGET_BYTES = 96 * 1024 * 1024
+_BYTES_PER_CELL = 24
+
 
 class FastBatchValidator:
     def __init__(
@@ -52,6 +67,7 @@ class FastBatchValidator:
         exclude_keywords=None,
         temp_diff_dir=None,
         export_diff=True,
+        low_memory=None,
     ):
         self.folder1 = Path(folder1)
         self.folder2 = Path(folder2)
@@ -67,6 +83,9 @@ class FastBatchValidator:
         # The per-cell diff file is optional: on a feed where most cells differ
         # it can reach millions of rows, and not everyone needs it.
         self.export_diff = bool(export_diff)
+        # ``None`` decides per file from its size; True/False force the staged
+        # or the in-memory path (tests use it to exercise both on one fixture).
+        self.low_memory = low_memory
         # Deferred: only create / adopt a temp dir after folders are validated,
         # otherwise a failed constructor leaks an empty mkdtemp().
         self.temp_diff_dir = temp_diff_dir
@@ -157,10 +176,6 @@ class FastBatchValidator:
                 self.logger.warn(f"  - {f}", filename="SYSTEM")
         return sorted(f1 & f2)
 
-    def _read_file(self, file_path: Path, filename: str) -> pl.DataFrame:
-        """Delegate to FileReader; filename is threaded through for log context."""
-        return self.file_reader._read_file(file_path, filename)
-
     # ------------------------------------------------------------------
     # SKU handling
     # ------------------------------------------------------------------
@@ -208,16 +223,29 @@ class FastBatchValidator:
         mapping = dict(zip(pairs["_sku_norm"].to_list(), pairs[raw_col].to_list()))
         return sorted(mapping.get(key, key) for key in wanted)
 
-    def _align_dataframes(self, df1, df2, filename):
-        """Row-align two DataFrames on the shared normalized SKU set.
+    def _shared_rows(self, df1, df2, filename):
+        """Row positions that align two frames on the shared normalized SKU set.
 
-        Both outputs are produced by joining the *same* sorted key frame, so
-        positional alignment (relied on by ColumnMatchStats) is guaranteed by
-        construction rather than by two independent sorts agreeing.
+        Returns ``(rows1, rows2)``: for every common SKU, in sorted key order,
+        the position of its first occurrence in each frame. Gathering those
+        positions produces the row-aligned pair the diff engine reads, so both
+        sides are ordered by the *same* key frame and positional alignment is
+        guaranteed by construction rather than by two independent sorts
+        agreeing.
+
+        Positions are returned rather than gathered frames: the diff engine
+        gathers one column at a time straight from the source, so no aligned
+        copy of the feed is ever built. Returning the frames would put a second
+        full copy of the data in memory for the whole comparison.
 
         Blank SKUs are excluded from the key frame. They would otherwise
         inner-join to each other and be compared as if they were one shared
         product row.
+
+        The inputs are the two key frames from ``_sku_frame``: ``_sku_norm``
+        plus the raw SKU column, nothing else. Every compared column stays out
+        of this step, so alignment costs one column per side no matter how
+        wide the feed is.
         """
         dup1 = df1.height - df1["_sku_norm"].n_unique()
         dup2 = df2.height - df2["_sku_norm"].n_unique()
@@ -227,37 +255,60 @@ class FastBatchValidator:
                 filename=filename,
             )
 
-        u1 = df1.unique(subset=["_sku_norm"], keep="first")
-        u2 = df2.unique(subset=["_sku_norm"], keep="first")
+        # First occurrence of every SKU, kept as a row index rather than as a
+        # copy of the row. ``df.unique()`` on the whole frame materialised a
+        # deduplicated copy of every compared column on both sides -- data
+        # that was copied only to be discarded again once the join had picked
+        # the rows out. Building the position table from the key column alone
+        # keeps that intermediate to two columns instead of all of them.
+        pos1 = (
+            df1.select("_sku_norm")
+            .with_row_index("__row")
+            .unique(subset=["_sku_norm"], keep="first")
+        )
+        pos2 = (
+            df2.select("_sku_norm")
+            .with_row_index("__row")
+            .unique(subset=["_sku_norm"], keep="first")
+        )
 
         keys = (
-            u1.select("_sku_norm")
-            .join(u2.select("_sku_norm"), on="_sku_norm", how="inner")
+            pos1.select("_sku_norm")
+            .join(pos2.select("_sku_norm"), on="_sku_norm", how="inner")
             .filter(pl.col("_sku_norm") != "")
             .sort("_sku_norm")
         )
 
-        df1_common = keys.join(u1, on="_sku_norm", how="left", maintain_order="left")
-        df2_common = keys.join(u2, on="_sku_norm", how="left", maintain_order="left")
+        rows1 = keys.join(pos1, on="_sku_norm", how="left", maintain_order="left")[
+            "__row"
+        ]
+        rows2 = keys.join(pos2, on="_sku_norm", how="left", maintain_order="left")[
+            "__row"
+        ]
 
         self.logger.debug(
-            f"  Aligned: {df1_common.height} common rows",
+            f"  Aligned: {keys.height} common rows",
             filename=filename,
         )
-        return df1_common, df2_common
+        return rows1, rows2
 
     # ------------------------------------------------------------------
     # Per-pair validation
     # ------------------------------------------------------------------
 
-    def _resolve_sku_columns(self, df1, df2, filename):
-        """Return (sku_col1, sku_col2) or a skip/error result dict."""
+    def _resolve_sku_columns(self, columns1, columns2, filename):
+        """Return (sku_col1, sku_col2) or a skip/error result dict.
+
+        Takes the two headers rather than the frames: the decision only ever
+        looked at column names, and the caller no longer materialises a frame
+        to get them.
+        """
         if self.auto_detect_sku:
             self.logger.detect("Auto-detecting SKU column...", filename=filename)
             if self.user_sku_column:
                 if (
-                    self.user_sku_column in df1.columns
-                    and self.user_sku_column in df2.columns
+                    self.user_sku_column in columns1
+                    and self.user_sku_column in columns2
                 ):
                     self.logger.detect(
                         f"Using user-specified: '{self.user_sku_column}'",
@@ -265,8 +316,8 @@ class FastBatchValidator:
                     )
                     return self.user_sku_column, self.user_sku_column, None
             sku_col1, sku_col2, confidence = self.sku_detector.detect_common_sku(
-                df1.columns,
-                df2.columns,
+                columns1,
+                columns2,
                 filename,
             )
             if sku_col1 is None:
@@ -299,8 +350,8 @@ class FastBatchValidator:
                 },
             )
         if (
-            self.user_sku_column not in df1.columns
-            or self.user_sku_column not in df2.columns
+            self.user_sku_column not in columns1
+            or self.user_sku_column not in columns2
         ):
             return (
                 None,
@@ -313,10 +364,12 @@ class FastBatchValidator:
             )
         return self.user_sku_column, self.user_sku_column, None
 
-    def _select_compare_columns(self, df1, df2, sku_col1, sku_col2, filename):
+    def _select_compare_columns(
+        self, columns1, columns2, sku_col1, sku_col2, filename
+    ):
         if self.compare_columns:
             valid_cols = [
-                c for c in self.compare_columns if c in df1.columns and c in df2.columns
+                c for c in self.compare_columns if c in columns1 and c in columns2
             ]
             missing = [c for c in self.compare_columns if c not in valid_cols]
             if missing:
@@ -325,7 +378,7 @@ class FastBatchValidator:
                     filename=filename,
                 )
         else:
-            common_cols = (set(df1.columns) & set(df2.columns)) - {
+            common_cols = (set(columns1) & set(columns2)) - {
                 sku_col1,
                 sku_col2,
                 "_sku_norm",
@@ -346,7 +399,7 @@ class FastBatchValidator:
 
         return valid_cols
 
-    def _missing_columns(self, df1, df2, sku_col1, sku_col2):
+    def _missing_columns(self, columns1, columns2, sku_col1, sku_col2):
         """Columns present on one side only, as a structure-difference report.
 
         Returns ``{"only_in_file1": [...], "only_in_file2": [...]}`` with both
@@ -375,8 +428,8 @@ class FastBatchValidator:
                 and not any(kw.lower() in c.lower() for kw in self.exclude_keywords)
             }
 
-        set1 = _candidate(df1.columns)
-        set2 = _candidate(df2.columns)
+        set1 = _candidate(columns1)
+        set2 = _candidate(columns2)
         return {
             "only_in_file1": sorted(set1 - set2),
             "only_in_file2": sorted(set2 - set1),
@@ -386,6 +439,33 @@ class FastBatchValidator:
         safe_name = re.sub(r"[^\w\-]", "_", filename)[:60]
         digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:8]
         return self.temp_diff_dir / f"diff_{safe_name}_{digest}.csv"
+
+    def _sku_frame(self, source, column: str) -> pl.DataFrame:
+        """``[raw SKU, _sku_norm]`` for one side — all alignment needs.
+
+        Reading only the key column is what keeps the alignment step cheap on
+        a staged pair: one column off disk, not a feed.
+        """
+        frame = source.read([column]).with_columns(
+            pl.col(column).cast(pl.String, strict=False).alias(column)
+        )
+        return frame.with_columns(
+            self._normalized_column(frame, column).alias("_sku_norm")
+        )
+
+    @staticmethod
+    def _column_groups(columns, row_count: int):
+        """Split the compared columns into memory-bounded groups.
+
+        The budget is in bytes, not columns: the same 16 columns are nothing
+        on a 10k-row feed and half a gigabyte on a 10M-row one. A feed that
+        fits in one group still takes exactly the old single-pass path.
+        """
+        if not columns:
+            return []
+        per_column = max(row_count, 1) * _BYTES_PER_CELL
+        size = max(1, _GROUP_TARGET_BYTES // per_column)
+        return [columns[i : i + size] for i in range(0, len(columns), size)]
 
     def _validate_single_pair(self, filename):
         file1_path = self.folder1 / filename
@@ -400,39 +480,40 @@ class FastBatchValidator:
             f"  Comparison: {file2_path.name} ({file2_path.suffix.upper()})",
             filename=filename,
         )
+        source1 = source2 = None
         try:
-            df1 = self._read_file(file1_path, filename)
-            df2 = self._read_file(file2_path, filename)
-            rows_file1, rows_file2 = df1.height, df2.height
+            source1 = self.file_reader.open_source(
+                file1_path, filename, self.low_memory
+            )
+            source2 = self.file_reader.open_source(
+                file2_path, filename, self.low_memory
+            )
+            rows_file1, rows_file2 = source1.height, source2.height
             self.logger.info(
-                f"  File 1: {rows_file1:,} rows, {df1.width} cols", filename=filename
+                f"  File 1: {rows_file1:,} rows, {len(source1.columns)} cols",
+                filename=filename,
             )
             self.logger.info(
-                f"  File 2: {rows_file2:,} rows, {df2.width} cols", filename=filename
+                f"  File 2: {rows_file2:,} rows, {len(source2.columns)} cols",
+                filename=filename,
             )
 
-            sku_col1, sku_col2, abort = self._resolve_sku_columns(df1, df2, filename)
+            sku_col1, sku_col2, abort = self._resolve_sku_columns(
+                source1.columns, source2.columns, filename
+            )
             if abort is not None:
                 return abort
             self.logger.match(f"SKU column File1: '{sku_col1}'", filename=filename)
             self.logger.match(f"SKU column File2: '{sku_col2}'", filename=filename)
 
-            df1 = df1.with_columns(
-                pl.col(sku_col1).cast(pl.String, strict=False).alias(sku_col1)
-            )
-            df2 = df2.with_columns(
-                pl.col(sku_col2).cast(pl.String, strict=False).alias(sku_col2)
-            )
+            # The key column is the only data alignment needs, so it is read on
+            # its own. On a staged pair that is one column off disk instead of
+            # a whole feed.
+            key1 = self._sku_frame(source1, sku_col1)
+            key2 = self._sku_frame(source2, sku_col2)
 
-            df1 = df1.with_columns(
-                self._normalized_column(df1, sku_col1).alias("_sku_norm")
-            )
-            df2 = df2.with_columns(
-                self._normalized_column(df2, sku_col2).alias("_sku_norm")
-            )
-
-            norm_set1 = self._norm_set(df1)
-            norm_set2 = self._norm_set(df2)
+            norm_set1 = self._norm_set(key1)
+            norm_set2 = self._norm_set(key2)
 
             common_norm = norm_set1 & norm_set2
             only_1 = norm_set1 - norm_set2
@@ -444,11 +525,9 @@ class FastBatchValidator:
                     filename=filename,
                 )
 
-            df1_common, df2_common = self._align_dataframes(df1, df2, filename)
-
             valid_cols = self._select_compare_columns(
-                df1,
-                df2,
+                source1.columns,
+                source2.columns,
                 sku_col1,
                 sku_col2,
                 filename,
@@ -459,17 +538,48 @@ class FastBatchValidator:
                     filename=filename,
                 )
 
-            missing_columns = self._missing_columns(df1, df2, sku_col1, sku_col2)
+            missing_columns = self._missing_columns(
+                source1.columns, source2.columns, sku_col1, sku_col2
+            )
+
+            # Look the raw spellings up while the key frames are still around,
+            # and only for the SKUs that are actually missing.
+            missing_in_file1 = self._raw_names(key2, sku_col2, only_2)
+            missing_in_file2 = self._raw_names(key1, sku_col1, only_1)
+
+            # Row positions, not gathered frames: the diff materialises one
+            # column at a time, so a group read plus these indices is the only
+            # copy of the compared data in flight.
+            rows1, rows2 = self._shared_rows(key1, key2, filename)
+            # Gathered once for the whole pair: the export needs the SKU of
+            # every mismatching row, and that column does not change per group.
+            sku_aligned = key1["_sku_norm"].gather(rows1)
+            del key1, key2
 
             diff_csv = self._diff_path(filename) if self.export_diff else None
-            column_stats = ColumnMatchStats.calculate(
-                df1_common,
-                df2_common,
-                sku_col1,
-                sku_col2,
-                valid_cols,
-                str(diff_csv) if diff_csv else None,
+            writer = (
+                ColumnMatchStats.DiffWriter(diff_csv) if diff_csv else None
             )
+            column_stats = {}
+            try:
+                for group in self._column_groups(valid_cols, rows1.len()):
+                    group1 = source1.read(group)
+                    group2 = source2.read(group)
+                    column_stats.update(
+                        ColumnMatchStats.calculate(
+                            group1,
+                            group2,
+                            group,
+                            writer=writer,
+                            rows1=rows1,
+                            rows2=rows2,
+                            sku=sku_aligned,
+                        )
+                    )
+                    del group1, group2
+            finally:
+                if writer is not None:
+                    writer.close()
 
             total_diffs = sum(s["mismatches"] for s in column_stats.values())
             avg_match_rate = (
@@ -485,15 +595,6 @@ class FastBatchValidator:
             avg_valid_match_rate = (
                 sum(valid_rates) / len(valid_rates) if valid_rates else None
             )
-
-            # Look the raw spellings up now, while the frames still exist,
-            # and only for the SKUs that are actually missing.
-            missing_in_file1 = self._raw_names(df2, sku_col2, only_2)
-            missing_in_file2 = self._raw_names(df1, sku_col1, only_1)
-
-            # Release the frames before returning; the summary below only
-            # needs the scalars computed above.
-            del df1, df2, df1_common, df2_common
 
             return {
                 "status": "success",
@@ -529,6 +630,12 @@ class FastBatchValidator:
                 f"  Traceback: {traceback.format_exc()}", filename=filename
             )
             return {"status": "error", "file": filename, "error": str(e)}
+        finally:
+            # A staged source deletes its Parquet parts here, so a failed pair
+            # cannot leave a copy of the feed behind on disk.
+            for source in (source1, source2):
+                if source is not None:
+                    source.close()
 
     # ------------------------------------------------------------------
     # Orchestration

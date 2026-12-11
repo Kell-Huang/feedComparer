@@ -295,7 +295,7 @@ class ColumnMatchStats:
 
     @staticmethod
     def _diff_frame(
-        df1_common: pl.DataFrame,
+        sku: pl.Series,
         s1: pl.Series,
         s2: pl.Series,
         e1: pl.Series,
@@ -305,6 +305,9 @@ class ColumnMatchStats:
     ) -> pl.DataFrame:
         """One chunk of diff rows, built with gathers so Polars does the rest.
 
+        ``sku`` is the aligned key column, already in comparison order, so a
+        chunk needs no frame around it — only the rows being written.
+
         The old loop ran ``str()`` three times per differing cell and handed
         the result to the csv module; this builds the same four columns with
         vectorised gathers and lets the Rust writer serialise them.
@@ -313,12 +316,7 @@ class ColumnMatchStats:
         mask2 = e2.gather(chunk)
         frame = pl.DataFrame(
             {
-                "sku": (
-                    df1_common["_sku_norm"]
-                    .gather(chunk)
-                    .cast(pl.String, strict=False)
-                    .fill_null("")
-                ),
+                "sku": sku.gather(chunk).cast(pl.String, strict=False).fill_null(""),
                 "value_file1": ColumnMatchStats._as_text(s1.gather(chunk)),
                 "value_file2": ColumnMatchStats._as_text(s2.gather(chunk)),
             }
@@ -338,159 +336,209 @@ class ColumnMatchStats:
         ).select(["sku", "column", "value_file1", "value_file2"])
 
     # ------------------------------------------------------------------
+    # Diff output
+    # ------------------------------------------------------------------
+
+    class DiffWriter:
+        """Append-only diff export, shared across column groups.
+
+        The header is written when the file is opened, so a pair with no
+        differences — or one whose every column was excluded — still leaves a
+        readable file. Groups append rows without a header, so the result is
+        byte-identical to writing the whole feed in one pass.
+        """
+
+        def __init__(self, path):
+            self._stream = open(path, "wb")
+            self._closed = False
+            # The chunk is empty, so only the column order and the header
+            # names matter, not the values passed in.
+            empty = pl.Series([], dtype=pl.String)
+            ColumnMatchStats._diff_frame(
+                empty,
+                empty,
+                empty,
+                pl.Series([], dtype=pl.Boolean),
+                pl.Series([], dtype=pl.Boolean),
+                "",
+                [],
+            ).write_csv(self._stream, include_header=True, include_bom=True)
+
+        def append(self, frame: pl.DataFrame) -> None:
+            frame.write_csv(self._stream, include_header=False)
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                self._stream.close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self.close()
+
+    # ------------------------------------------------------------------
     # Entry point
     # ------------------------------------------------------------------
 
     @staticmethod
     def calculate(
-        df1_common: pl.DataFrame,
-        df2_common: pl.DataFrame,
-        sku_col1,
-        sku_col2,
+        df1: pl.DataFrame,
+        df2: pl.DataFrame,
         compare_cols: List[str],
-        diff_csv_path: str,
+        writer=None,
+        rows1=None,
+        rows2=None,
+        sku=None,
     ) -> Dict:
-        """Compare columns and stream differences to a CSV file.
+        """Compare columns and stream differences to ``writer``.
 
-        Precondition: df1_common and df2_common are row-aligned on _sku_norm
-        (guaranteed by FastBatchValidator._align_dataframes).
+        ``df1`` / ``df2`` hold the columns being compared — nothing else is
+        needed, which is what lets the caller hand over one column group at a
+        time instead of a whole feed. When ``rows1`` / ``rows2`` are given they
+        select, in the same order, the rows of each side that line up (see
+        ``FastBatchValidator._shared_rows``); when omitted the frames are
+        assumed to be aligned by position already.
 
-        Differences are streamed to ``diff_csv_path`` in chunks. Pass ``None``
-        to compute the numbers without writing the file — the detail export is
+        ``sku`` is the aligned key column. The caller computes it once for the
+        whole pair; gathering it again per group would copy a string column per
+        group for no gain.
+
+        Positions are preferred over pre-gathered frames on purpose: gathering
+        both sides up front materialises two extra copies of the whole feed
+        and holds them for the entire diff, which is precisely what a
+        full-column comparison of a large pair cannot afford. Here only the
+        column being compared is ever materialised, so the in-flight set stays
+        at one column regardless of how many columns the feed has.
+
+        ``writer`` is a :class:`ColumnMatchStats.DiffWriter`. Pass ``None`` to
+        compute the numbers without writing the file — the detail export is
         optional, and skipping it avoids a lot of I/O on a feed where most
         cells differ.
         """
         stats = {}
-        row_count = df1_common.height
+        if rows1 is None:
+            row_count = df1.height
+            if sku is None:
+                sku = df1["_sku_norm"]
+        else:
+            row_count = rows1.len()
+            if sku is None:
+                # One gather of the key column only: the export needs the SKU
+                # of every mismatching row, and that is a string column, not a
+                # frame.
+                sku = df1["_sku_norm"].gather(rows1)
         values_equal = ColumnMatchStats._values_equal
 
-        # The diff file is optional: with no path, the comparison still runs
-        # and every counter is still produced, only nothing is written.
-        stream = open(diff_csv_path, "wb") if diff_csv_path else None
-        if stream is not None:
-            # The header goes in up front, so a file with no differences still
-            # has one — the export is read by people, not just by this code.
-            ColumnMatchStats._diff_frame(
-                df1_common,
-                df1_common["_sku_norm"],
-                df1_common["_sku_norm"],
-                pl.Series([], dtype=pl.Boolean),
-                pl.Series([], dtype=pl.Boolean),
-                "",
-                [],
-            ).write_csv(stream, include_header=True, include_bom=True)
-        try:
-            for col in compare_cols:
-                if col not in df1_common.columns or col not in df2_common.columns:
-                    continue
+        for col in compare_cols:
+            if col not in df1.columns or col not in df2.columns:
+                continue
 
-                s1 = df1_common[col]
-                s2 = df2_common[col]
+            s1 = df1[col] if rows1 is None else df1[col].gather(rows1)
+            s2 = df2[col] if rows2 is None else df2[col].gather(rows2)
 
-                e1 = ColumnMatchStats._empty_mask(s1)
-                e2 = ColumnMatchStats._empty_mask(s2)
+            e1 = ColumnMatchStats._empty_mask(s1)
+            e2 = ColumnMatchStats._empty_mask(s2)
 
-                both_empty = e1 & e2
-                only1 = e1 & ~e2
-                only2 = ~e1 & e2
+            both_empty = e1 & e2
+            only1 = e1 & ~e2
+            only2 = ~e1 & e2
 
-                t1 = s1.cast(pl.String, strict=False).fill_null("")
-                t2 = s2.cast(pl.String, strict=False).fill_null("")
+            t1 = s1.cast(pl.String, strict=False).fill_null("")
+            t2 = s2.cast(pl.String, strict=False).fill_null("")
 
-                # Tier one: cells that are non-empty and textually identical
-                # are exact matches without any Python involvement.
-                same_text = t1 == t2
-                exact_fast = (~e1) & (~e2) & same_text
-                # Tier two candidates: non-empty on both sides, different text.
-                need_check = (~e1) & (~e2) & (~same_text)
+            # Tier one: cells that are non-empty and textually identical
+            # are exact matches without any Python involvement.
+            same_text = t1 == t2
+            exact_fast = (~e1) & (~e2) & same_text
+            # Tier two candidates: non-empty on both sides, different text.
+            need_check = (~e1) & (~e2) & (~same_text)
 
-                both_nan = int(both_empty.sum())
-                only1_count = int(only1.sum())
-                only2_count = int(only2.sum())
+            both_nan = int(both_empty.sum())
+            only1_count = int(only1.sum())
+            only2_count = int(only2.sum())
 
-                # Row positions stay as numpy arrays: a column where most
-                # cells differ produced three Python lists of 150k ints here
-                # (need_idx, the failing set, the sorted union), which cost
-                # more than the data they described.
-                need_idx = need_check.arg_true().to_numpy()
-                failing = _EMPTY_INDEX
-                if need_idx.size:
-                    sub1 = s1.gather(need_idx).to_list()
-                    sub2 = s2.gather(need_idx).to_list()
-                    equal = np.fromiter(
-                        (values_equal(a, b) for a, b in zip(sub1, sub2)),
-                        dtype=bool,
-                        count=need_idx.size,
-                    )
-                    failing = need_idx[~equal]
+            # Row positions stay as numpy arrays: a column where most
+            # cells differ produced three Python lists of 150k ints here
+            # (need_idx, the failing set, the sorted union), which cost
+            # more than the data they described.
+            need_idx = need_check.arg_true().to_numpy()
+            failing = _EMPTY_INDEX
+            if need_idx.size:
+                sub1 = s1.gather(need_idx).to_list()
+                sub2 = s2.gather(need_idx).to_list()
+                equal = np.fromiter(
+                    (values_equal(a, b) for a, b in zip(sub1, sub2)),
+                    dtype=bool,
+                    count=need_idx.size,
+                )
+                failing = need_idx[~equal]
 
-                # Tier-two rows that passed the equivalence rules are matches
-                # too. Omitting them made the counters fail to add up to
-                # total_compared (e.g. "11.00" vs "11" counted as neither).
-                equivalent = int(need_idx.size - failing.size)
-                exact_matches = both_nan + int(exact_fast.sum()) + equivalent
-                mismatches = only1_count + only2_count + int(failing.size)
-                total_compared = row_count
+            # Tier-two rows that passed the equivalence rules are matches
+            # too. Omitting them made the counters fail to add up to
+            # total_compared (e.g. "11.00" vs "11" counted as neither).
+            equivalent = int(need_idx.size - failing.size)
+            exact_matches = both_nan + int(exact_fast.sum()) + equivalent
+            mismatches = only1_count + only2_count + int(failing.size)
+            total_compared = row_count
 
-                # Emit mismatch rows in DataFrame order for a stable diff file.
-                only1_idx = only1.arg_true().to_numpy()
-                only2_idx = only2.arg_true().to_numpy()
-                if stream is not None and (
-                    only1_idx.size or only2_idx.size or failing.size
+            # Emit mismatch rows in DataFrame order for a stable diff file.
+            only1_idx = only1.arg_true().to_numpy()
+            only2_idx = only2.arg_true().to_numpy()
+            if writer is not None and (
+                only1_idx.size or only2_idx.size or failing.size
+            ):
+                # union1d sorts and de-duplicates, same as the old
+                # sorted(set(...)) but without the Python objects.
+                mismatch_idx = np.union1d(np.union1d(only1_idx, only2_idx), failing)
+                for start in range(
+                    0, mismatch_idx.size, ColumnMatchStats._WRITE_CHUNK_ROWS
                 ):
-                    # union1d sorts and de-duplicates, same as the old
-                    # sorted(set(...)) but without the Python objects.
-                    mismatch_idx = np.union1d(np.union1d(only1_idx, only2_idx), failing)
-                    for start in range(
-                        0, mismatch_idx.size, ColumnMatchStats._WRITE_CHUNK_ROWS
-                    ):
-                        chunk = mismatch_idx[
-                            start : start + ColumnMatchStats._WRITE_CHUNK_ROWS
-                        ].tolist()
-                        frame = ColumnMatchStats._diff_frame(
-                            df1_common, s1, s2, e1, e2, col, chunk
-                        )
-                        frame.write_csv(stream, include_header=False)
+                    chunk = mismatch_idx[
+                        start : start + ColumnMatchStats._WRITE_CHUNK_ROWS
+                    ].tolist()
+                    frame = ColumnMatchStats._diff_frame(
+                        sku, s1, s2, e1, e2, col, chunk
+                    )
+                    writer.append(frame)
 
-                match_rate = (
-                    (exact_matches / total_compared * 100) if total_compared > 0 else 0
-                )
-                # Valid match rate (calibre A): exclude rows that are empty on
-                # both sides. Two feeds often share a mostly-empty optional
-                # column; counting those empties as "matches" inflated the
-                # headline rate and hid how the actually-populated cells fared.
-                # Here the denominator is "at least one side has a value", and
-                # a one-sided empty still counts as a mismatch (only1/only2 are
-                # part of ``mismatches``, never of ``exact_matches``).
-                valid_total = total_compared - both_nan
-                valid_matches = exact_matches - both_nan
-                valid_match_rate = (
-                    (valid_matches / valid_total * 100) if valid_total > 0 else None
-                )
+            match_rate = (
+                (exact_matches / total_compared * 100) if total_compared > 0 else 0
+            )
+            # Valid match rate (calibre A): exclude rows that are empty on
+            # both sides. Two feeds often share a mostly-empty optional
+            # column; counting those empties as "matches" inflated the
+            # headline rate and hid how the actually-populated cells fared.
+            # Here the denominator is "at least one side has a value", and
+            # a one-sided empty still counts as a mismatch (only1/only2 are
+            # part of ``mismatches``, never of ``exact_matches``).
+            valid_total = total_compared - both_nan
+            valid_matches = exact_matches - both_nan
+            valid_match_rate = (
+                (valid_matches / valid_total * 100) if valid_total > 0 else None
+            )
 
-                stats[col] = {
-                    "total_compared": total_compared,
-                    "exact_matches": exact_matches,
-                    "mismatches": mismatches,
-                    "both_nan": both_nan,
-                    "only_file1_nan": only1_count,
-                    "only_file2_nan": only2_count,
-                    "match_rate": truncate2(match_rate),
-                    "status": _rate_status(match_rate),
-                    "valid_match_rate": (
-                        truncate2(valid_match_rate)
-                        if valid_match_rate is not None
-                        else None
-                    ),
-                    "valid_status": (
-                        _rate_status(valid_match_rate)
-                        if valid_match_rate is not None
-                        else None
-                    ),
-                }
-        finally:
-            if stream is not None:
-                stream.close()
+            stats[col] = {
+                "total_compared": total_compared,
+                "exact_matches": exact_matches,
+                "mismatches": mismatches,
+                "both_nan": both_nan,
+                "only_file1_nan": only1_count,
+                "only_file2_nan": only2_count,
+                "match_rate": truncate2(match_rate),
+                "status": _rate_status(match_rate),
+                "valid_match_rate": (
+                    truncate2(valid_match_rate)
+                    if valid_match_rate is not None
+                    else None
+                ),
+                "valid_status": (
+                    _rate_status(valid_match_rate)
+                    if valid_match_rate is not None
+                    else None
+                ),
+            }
         return stats
 
     @staticmethod

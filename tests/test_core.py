@@ -11,6 +11,7 @@ from pathlib import Path
 import make_test_data as gen
 import polars as pl
 
+from core.columns import FrameSource
 from core.logger import DebugLogger
 from core.normalizer import SKUNormalizer
 from core.reader import FileReader, _CSV_CHUNK_ROWS
@@ -283,9 +284,11 @@ def test_stats_counters_are_consistent():
     df1 = pl.DataFrame({"_sku_norm": ["a", "b", "c"], "v": ["1", "", "x"]})
     df2 = pl.DataFrame({"_sku_norm": ["a", "b", "c"], "v": ["1.0", "y", "x"]})
     with tempfile.TemporaryDirectory() as tmp:
-        stats = ColumnMatchStats.calculate(
-            df1, df2, "sku", "sku", ["v"], str(Path(tmp) / "d.csv")
-        )
+        writer = ColumnMatchStats.DiffWriter(Path(tmp) / "d.csv")
+        try:
+            stats = ColumnMatchStats.calculate(df1, df2, ["v"], writer=writer)
+        finally:
+            writer.close()
         s = stats["v"]
         assert s["total_compared"] == 3
         assert s["exact_matches"] + s["mismatches"] == s["total_compared"]
@@ -447,9 +450,7 @@ def test_valid_match_rate_excludes_both_empty():
     df1 = pl.DataFrame([sku, col1])
     df2 = pl.DataFrame([sku, col2])
 
-    stats = ColumnMatchStats.calculate(
-        df1, df2, "sku", "sku", ["col"], None
-    )
+    stats = ColumnMatchStats.calculate(df1, df2, ["col"])
     s = stats["col"]
 
     # Both-empty rows are counted but must not feed the valid rate.
@@ -474,7 +475,7 @@ def test_valid_match_rate_none_when_all_empty():
     empty = pl.Series("col", [None, None, None])
     df = pl.DataFrame([sku, empty])
 
-    stats = ColumnMatchStats.calculate(df, df, "sku", "sku", ["col"], None)
+    stats = ColumnMatchStats.calculate(df, df, ["col"])
     s = stats["col"]
     assert s["both_nan"] == 3
     assert s["valid_match_rate"] is None
@@ -683,12 +684,14 @@ def test_diff_export_can_be_skipped():
 
     with tempfile.TemporaryDirectory() as tmp:
         with_file = Path(tmp) / "diff.csv"
-        written = ColumnMatchStats.calculate(
-            left, right, "sku", "sku", ["title", "price"], str(with_file)
-        )
-        skipped = ColumnMatchStats.calculate(
-            left, right, "sku", "sku", ["title", "price"], None
-        )
+        writer = ColumnMatchStats.DiffWriter(with_file)
+        try:
+            written = ColumnMatchStats.calculate(
+                left, right, ["title", "price"], writer=writer
+            )
+        finally:
+            writer.close()
+        skipped = ColumnMatchStats.calculate(left, right, ["title", "price"])
 
         assert written == skipped  # same numbers either way
         assert written["title"]["mismatches"] == 1
@@ -709,7 +712,11 @@ def test_diff_file_always_has_a_header():
     right = left.clone()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "same.csv"
-        ColumnMatchStats.calculate(left, right, "sku", "sku", ["title"], str(path))
+        writer = ColumnMatchStats.DiffWriter(path)
+        try:
+            ColumnMatchStats.calculate(left, right, ["title"], writer=writer)
+        finally:
+            writer.close()
         assert path.read_text(encoding="utf-8-sig").splitlines() == [
             "sku,column,value_file1,value_file2"
         ]
@@ -789,3 +796,196 @@ def test_equivalence_still_holds_after_the_date_gate():
     assert not S._values_equal("2024-01-05", "2024-01-06")
     assert not S._values_equal("Blue T-Shirt", "Red Hoodie")
     assert S._values_equal("11.00", "11")
+
+
+# ---------------------------------------------------------------------------
+# Column sources: the staged (low-memory) path must be a pure optimisation
+# ---------------------------------------------------------------------------
+
+
+def _pair_snapshot(low_memory, force_streaming):
+    """Run the fixture pair and return everything that must not vary.
+
+    Forcing the staging thresholds to zero makes *every* file take the staged
+    path, so the small fixtures exercise exactly the code a multi-GiB feed
+    would, including the stdlib CSV parser and the streaming XML walk.
+    """
+    import shutil
+
+    import core.reader as reader_mod
+
+    _ensure_data()
+    saved = (
+        reader_mod._STAGE_THRESHOLD_BYTES,
+        reader_mod._POLARS_STAGE_LIMIT,
+        reader_mod._XML_STAGE_THRESHOLD_BYTES,
+    )
+    if force_streaming:
+        reader_mod._STAGE_THRESHOLD_BYTES = 0
+        reader_mod._POLARS_STAGE_LIMIT = 0
+        reader_mod._XML_STAGE_THRESHOLD_BYTES = 0
+
+    tmp = Path(tempfile.mkdtemp(prefix="fc_pair_"))
+    validator = None
+    try:
+        validator = FastBatchValidator(
+            str(SITE_A),
+            str(SITE_B),
+            None,
+            [],
+            debug=False,
+            max_workers=1,
+            export_diff=True,
+            temp_diff_dir=tmp,
+            low_memory=low_memory,
+        )
+        result = validator.validate_all_parallel()
+        snapshot = {}
+        for name, res in result["files"].items():
+            if res["status"] != "success":
+                snapshot[name] = (res["status"], res.get("reason"))
+                continue
+            snapshot[name] = (
+                Path(res["diff_csv_path"]).read_bytes(),
+                res["summary"],
+                res["column_stats"],
+                res["missing_in_file1"],
+                res["missing_in_file2"],
+                res["missing_columns"],
+            )
+        return snapshot
+    finally:
+        if validator is not None:
+            validator.cleanup()
+        (
+            reader_mod._STAGE_THRESHOLD_BYTES,
+            reader_mod._POLARS_STAGE_LIMIT,
+            reader_mod._XML_STAGE_THRESHOLD_BYTES,
+        ) = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_staged_path_matches_the_in_memory_path():
+    """Same pair, same numbers, same diff bytes — whichever way it is read."""
+    in_memory = _pair_snapshot(low_memory=False, force_streaming=False)
+    staged = _pair_snapshot(low_memory=True, force_streaming=False)
+
+    assert len(in_memory) > 5  # the fixture set really is being compared
+    assert staged == in_memory
+
+
+def test_streaming_csv_and_xml_parsers_match_the_strict_ones():
+    """The bounded parsers are the default above the size thresholds, so their
+    output must be indistinguishable from the parsers they replace."""
+    in_memory = _pair_snapshot(low_memory=False, force_streaming=False)
+    streamed = _pair_snapshot(low_memory=True, force_streaming=True)
+
+    assert streamed == in_memory
+
+
+def test_staged_parts_are_deleted_after_a_pair():
+    """Staging writes a copy of the feed to disk; it must not outlive the pair."""
+    before = set(Path(tempfile.gettempdir()).glob("feed_stage_*"))
+    _pair_snapshot(low_memory=True, force_streaming=False)
+    leftover = set(Path(tempfile.gettempdir()).glob("feed_stage_*")) - before
+    assert not leftover
+
+
+def test_column_groups_cover_every_column_once():
+    columns = [f"c{i}" for i in range(40)]
+
+    # A feed small enough to fit the budget keeps the old single-pass shape.
+    assert FastBatchValidator._column_groups(columns, 1_000) == [columns]
+    assert FastBatchValidator._column_groups([], 1_000) == []
+
+    # A feed that does not fit is split, in order, with nothing dropped.
+    groups = FastBatchValidator._column_groups(columns, 1_000_000)
+    assert len(groups) > 1
+    assert [c for group in groups for c in group] == columns
+    assert max(len(group) for group in groups) == 4  # 96 MB / (1M * 24 B)
+
+
+def test_streamed_xml_matches_the_in_memory_parser():
+    """Every document shape must stream to exactly what the slow path builds."""
+    cases = {
+        # Nested elements, attributes and a key missing from one row.
+        "catalog": (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            "<catalog>"
+            '<product id="1"><title>A</title><price>10</price></product>'
+            '<product id="2"><title>B</title><price>20</price><extra>x</extra></product>'
+            "</catalog>"
+        ),
+        # Byte-order mark plus a namespace-free product feed.
+        "bom": (
+            "\ufeff<products>"
+            "<product><id>1</id><name>A</name></product>"
+            "<product><id>2</id><name>B</name></product>"
+            "</products>"
+        ),
+        # Namespaced tags (``g:id``) must flatten the same way.
+        "namespaced": (
+            '<rss xmlns:g="http://base.google.com/ns/1.0"><channel>'
+            "<item><g:id>1</g:id><title>A</title></item>"
+            "<item><g:id>2</g:id><title>B</title></item>"
+            "</channel></rss>"
+        ),
+        # Rows nested one level deeper than the root.
+        "nested": (
+            "<feed><list>"
+            "<entry><id>1</id></entry><entry><id>2</id></entry>"
+            "</list></feed>"
+        ),
+    }
+    reader = FileReader(DebugLogger())
+    for name, xml in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "feed.xml"
+            path.write_bytes(xml.encode("utf-8"))
+            in_memory = reader._xml_dataframe(path.read_bytes(), "feed.xml")
+
+            workdir = Path(tmp) / "stage"
+            workdir.mkdir()
+            parts = reader._stage_xml(path, "feed.xml", workdir)
+            assert parts, name  # these shapes must all be streamable
+            streamed = pl.read_parquet([str(p) for p in parts])
+
+        assert streamed.columns == in_memory.columns, name
+        assert streamed.rows() == in_memory.rows(), name
+
+
+def test_unstreamable_xml_falls_back_instead_of_failing():
+    """A document the streaming walk cannot classify is read the old way."""
+    xml = "<rows><sku>S1</sku><sku>S2</sku></rows>"  # leaves have no fields
+    reader = FileReader(DebugLogger())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "feed.xml"
+        path.write_bytes(xml.encode("utf-8"))
+        workdir = Path(tmp) / "stage"
+        workdir.mkdir()
+        assert reader._stage_xml(path, "feed.xml", workdir) is None
+        source = reader.open_source(path, "feed.xml", low_memory=True)
+        try:
+            assert isinstance(source, FrameSource)
+            assert source.columns == []  # what the in-memory parser makes of it
+        finally:
+            source.close()
+
+
+def test_lenient_file_and_byte_parsers_agree():
+    """The disk parser must read exactly what the byte parser reads."""
+    content = (
+        "sku,title,price\n"
+        '1,"Laptop, 15 inch",10\n'
+        '2,"multi\nline",20\n'
+        '3,unbalanced "quote,30\n'
+    )
+    reader = FileReader(DebugLogger())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dirty.csv"
+        path.write_bytes(content.encode("utf-8"))
+        from_bytes = reader._read_csv_lenient(path.read_bytes(), ",", "dirty.csv")
+        from_path = reader._read_csv_lenient_path(path, ",", "dirty.csv")
+
+    assert from_path.equals(from_bytes)
+    assert from_path.height == 3
