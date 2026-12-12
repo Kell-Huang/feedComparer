@@ -37,6 +37,34 @@ class DownloadPair:
         right = self.right_name or f"<{self.right_url}>"
         return f"{left} vs {right}"
 
+    @property
+    def ordinal(self) -> str:
+        """The user-facing sequence number: ``#1`` for ``pair_0001``.
+
+        Display only. Every key the pipeline uses stays ``pair_id`` (the
+        downloader writes ``pair_0001.csv``) or the filename itself; nothing
+        parses this string back. It exists because the downloader deliberately
+        gives both sides the same file name, so ``display_name`` reads
+        identically for every pair whose feeds share a name -- and an id that
+        differs only in its last digits is not something a reader can scan.
+        """
+        tail = self.pair_id.rsplit("_", 1)[-1]
+        return f"#{int(tail)}" if tail.isdigit() else f"#{self.pair_id}"
+
+    @property
+    def label(self) -> str:
+        """``#1 · feed.csv ↔ feed.csv`` — the ordinal, then both file names.
+
+        This is what the UI shows wherever a pair needs to be identified: the
+        ordinal sits at the start of the cell, where a reader's eye lands
+        first, instead of being appended as a suffix after two identical
+        names. ``display_name`` is kept for the callers that want the bare
+        names (log lines written by the downloader).
+        """
+        left = self.left_name or f"<{self.left_url}>"
+        right = self.right_name or f"<{self.right_url}>"
+        return f"{self.ordinal} · {left} ↔ {right}"
+
 
 @dataclass
 class DownloadResult:
@@ -85,36 +113,6 @@ class DownloadSession:
     @property
     def cancelled(self) -> list:
         return [r for r in self.results if r.cancelled]
-
-    def name_map(self) -> dict:
-        """Map pair_id -> display_name. Available before any download."""
-        return {p.pair_id: p.display_name for p in self.pairs}
-
-    def path_map(self) -> dict:
-        """Map pair_id -> (left_path, right_path). Only populated for successful pairs."""
-        return {
-            r.pair.pair_id: (r.left_path, r.right_path)
-            for r in self.results
-            if r.success
-        }
-
-    def iter_successful(self):
-        """Yield (pair_id, display_name, filename, left_path, right_path).
-
-        filename is the basename shared by left and right (extension consistency
-        is enforced by the downloader) and is the key used by
-        FastBatchValidator.matching_files. Consumers should prefer this over
-        name_map() + path_map() when both display info and file paths are needed.
-        """
-        for r in self.results:
-            if r.success and r.left_path is not None and r.right_path is not None:
-                yield (
-                    r.pair.pair_id,
-                    r.pair.display_name,
-                    r.left_path.name,
-                    r.left_path,
-                    r.right_path,
-                )
 
     def cleanup(self):
         """Remove the entire run directory tree. Safe to call multiple times.

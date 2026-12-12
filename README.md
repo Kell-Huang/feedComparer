@@ -96,10 +96,40 @@ in your editor.
 - Values are compared case-sensitively; the "Case Sensitive" toggle applies to
   SKU matching.
 - Columns present on one side only are surfaced as a structure difference (the
-  "Missing Cols" column and the "Column Structure" tab), excluding the SKU
-  column, the internal alignment key, and excluded keywords.
+  "Missing" column, the "Column Structure" tab, and `Column_Structure.csv` in
+  the report), excluding the SKU column, the internal alignment key, and
+  excluded keywords.
 - Excluded column keywords default to `stock, price`, editable on the Settings
   tab; changes apply to the next run, not to one in flight.
+
+## How a pair is named
+
+Both sides of a downloaded pair are staged under the same file name — that is
+what lets the validator pair them by filename intersection — and the name is
+the internal id (`pair_0001.csv`). The id is the key, so it never appears as a
+label:
+
+| Where | Shows |
+|---|---|
+| Pairing map / table | `1 · feed.csv` per node, and `feed.csv · eu.example.com` in the table |
+| Results `File` column | `#1 · feed.csv ↔ feed.csv` — the ordinal first |
+| Results `Sites` column | `eu.example.com ↔ us.example.com` (hidden for local folders) |
+| Debug log column | `#1 · feed.csv ↔ feed.csv`, not `pair_0001.csv` |
+| Report | the same labels in `Files.csv`, `Column_Structure.csv`, `Debug_Log.csv` |
+| Report file names | `diff_feed_feed_pair_0001.csv`, `only_baseline_feed_feed_pair_0001.csv` |
+
+Labels stay readable (`#`, `·`, `↔`); file names do not, because a zip member
+ends up in a shell, in Excel's formula bar and in a path. Per-pair files
+therefore share one ASCII-safe stem — `<kind>_<left>_<right>_<pair_id>.csv` —
+with the id last, since it is the only part guaranteed unique:
+
+    diff_feed_feed_pair_0001.csv
+    only_baseline_feed_feed_pair_0001.csv
+    only_comparison_feed_feed_pair_0001.csv
+
+Fixed files keep `Title_Case` (`Summary.csv`, `Files.csv`, `Column_Structure.csv`).
+The ordinal is display only, derived from `pair_id`; the staged filename, the
+`pair_id` column and the filename-intersection pairing are unchanged.
 
 ## Temporary files
 

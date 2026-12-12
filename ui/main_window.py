@@ -31,7 +31,6 @@ Run-state contract:
 
 import csv
 import json
-import re
 import shutil
 import tempfile
 import traceback
@@ -66,6 +65,7 @@ from .file_mode_tab import FileModeTab
 from .icons import make_icon
 from .layout_utils import scrollable_container
 from .manual_url_tab import ManualUrlTab
+from .naming import export_stem, safe_filename
 from .results_panel import ResultsPanel
 from .theme import app_icon
 from .workers import DownloadAndCompareWorker, ValidationWorker
@@ -115,11 +115,10 @@ def _load_config() -> dict:
     return default
 
 
-def _safe_filename(name: str) -> str:
-    """Strip characters that are illegal in file names, and collapse spaces."""
-    cleaned = re.sub(r'[<>:"/\\|?*]', "_", name)
-    cleaned = re.sub(r"\s+", "_", cleaned).strip("_")
-    return cleaned or "unnamed"
+# The per-pair export naming lives in ``ui/naming.py``; this alias is kept
+# because the report zip's own default name (the one shown in the save dialog)
+# still goes through it, and callers/tests import it from here.
+_safe_filename = safe_filename
 
 
 class MainWindow(QMainWindow):
@@ -803,6 +802,24 @@ class MainWindow(QMainWindow):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
+            # Names already handed out below. A real ``pair_id`` makes every
+            # per-pair stem unique, but the fallback stem (a result dict with no
+            # pair id) is a slug of the display name, and two display names can
+            # collapse onto one slug. Without this guard the second write would
+            # silently overwrite the first and that pair's diff would vanish
+            # from the report.
+            used_names = set()
+
+            def member(name: str) -> Path:
+                candidate = name
+                suffix = 2
+                while candidate in used_names:
+                    base, _dot, ext = name.rpartition(".")
+                    candidate = f"{base}_{suffix}.{ext}"
+                    suffix += 1
+                used_names.add(candidate)
+                return tmp / candidate
+
             overall = results.get("overall", {})
             if overall:
                 self._write_csv(tmp / "Summary.csv", list(overall.keys()), [overall])
@@ -884,7 +901,14 @@ class MainWindow(QMainWindow):
                     # *count*, so emit the actual list as a per-pair CSV (one
                     # file per side) for anyone who needs to reconcile them.
                     if r.get("status") == "success":
-                        safe = _safe_filename(display_name)
+                        # The same stem as this pair's diff file, so the three
+                        # per-pair CSVs read as one family and sort together.
+                        stem = export_stem(
+                            display_name,
+                            r.get("pair_id", ""),
+                            r.get("left_name", ""),
+                            r.get("right_name", ""),
+                        )
                         # The keys name where a SKU is *absent*, not where it
                         # is: ``missing_in_file2`` is the set that appears in
                         # the baseline only. Reading them by intuition swaps
@@ -893,12 +917,12 @@ class MainWindow(QMainWindow):
                         only_comparison = r.get("missing_in_file1") or []
                         if only_baseline:
                             self._write_sku_list(
-                                tmp / f"Only_Baseline_SKUs_{safe}.csv",
+                                member(f"only_baseline_{stem}.csv"),
                                 only_baseline,
                             )
                         if only_comparison:
                             self._write_sku_list(
-                                tmp / f"Only_Comparison_SKUs_{safe}.csv",
+                                member(f"only_comparison_{stem}.csv"),
                                 only_comparison,
                             )
 
@@ -925,6 +949,40 @@ class MainWindow(QMainWindow):
                     file_rows,
                 )
 
+                # The Column Structure tab, as one file for the whole run.
+                # Files.csv already carries the same lists as two semicolon-
+                # joined cells, which is enough to sort by but not to read when
+                # a pair drifts by dozens of columns. One row per side that has
+                # extra columns; the file is written even when it holds no
+                # rows, so its absence in a report means "not exported" rather
+                # than "nothing found".
+                structure_rows = []
+                for display_name, r in files.items():
+                    if r.get("status") != "success":
+                        continue
+                    missing = r.get("missing_columns") or {}
+                    for key, side in (
+                        ("only_in_file1", "Only in Baseline"),
+                        ("only_in_file2", "Only in Comparison"),
+                    ):
+                        columns = missing.get(key) or []
+                        if columns:
+                            structure_rows.append(
+                                {
+                                    "File": display_name,
+                                    "Pair_ID": r.get("pair_id", ""),
+                                    "Side": side,
+                                    "Column_Count": len(columns),
+                                    "Columns": ", ".join(columns),
+                                }
+                            )
+                structure_rows.sort(key=lambda r: (r["Pair_ID"], r["Side"]))
+                self._write_csv(
+                    tmp / "Column_Structure.csv",
+                    ["File", "Pair_ID", "Side", "Column_Count", "Columns"],
+                    structure_rows,
+                )
+
             debug_logs = results.get("debug_logs", [])
             if debug_logs:
                 self._write_csv(
@@ -945,13 +1003,15 @@ class MainWindow(QMainWindow):
                 if MERGE_DIFF_FILES:
                     self._write_merged_diff(tmp, diff_paths, site1, site2)
                 else:
-                    for display_name, diff_path in diff_paths:
+                    for _display_name, diff_path, stem in diff_paths:
                         if not Path(diff_path).exists():
                             continue
-                        safe = _safe_filename(display_name)
+                        # ``diff_<left>_<right>_<pair_id>.csv``: the pair id is
+                        # what makes the name unique, the feed names are what
+                        # make it readable in a folder listing.
                         self._copy_diff_streaming(
                             Path(diff_path),
-                            tmp / f"Differences_{safe}.csv",
+                            member(f"diff_{stem}.csv"),
                             site1,
                             site2,
                         )
@@ -982,14 +1042,14 @@ class MainWindow(QMainWindow):
     def _write_merged_diff(self, tmp: Path, diff_paths, site1: str, site2: str) -> None:
         """Merge per-pair diff CSVs into one file, streaming rows."""
         with open(
-            tmp / "Differences.csv", "w", encoding="utf-8-sig", newline=""
+            tmp / "diff.csv", "w", encoding="utf-8-sig", newline=""
         ) as f_out:
             writer = csv.writer(f_out)
             if site1 and site2:
                 writer.writerow(["sku", "column", site1, site2, "Pair"])
             else:
                 writer.writerow(["sku", "column", "Baseline", "Comparison", "Pair"])
-            for display_name, diff_path in diff_paths:
+            for display_name, diff_path, _stem in diff_paths:
                 if not Path(diff_path).exists():
                     continue
                 with open(diff_path, "r", encoding="utf-8-sig", newline="") as f_in:

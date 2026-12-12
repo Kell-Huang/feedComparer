@@ -421,10 +421,18 @@ class DownloadAndCompareWorker(QThread):
             self.error.emit(f"{e}\n\n{traceback.format_exc()}")
 
     def _merge_results(self, validator_results: dict, session: DownloadSession) -> dict:
-        """Map validator filename keys to user-visible display names.
+        """Map validator filename keys to user-visible pair labels.
 
-        Conflicts on display_name (e.g. two manual pairs configured identically)
-        are disambiguated by appending the pair_id rather than overwriting.
+        The validator keys its output by the file it read, and the downloader
+        names that file ``pair_0001.csv`` — an internal id, identical for every
+        pair except in its last digits. Each entry is therefore relabelled with
+        ``DownloadPair.label`` (``#1 · feed.csv ↔ feed.csv``), which puts a
+        sequence number the user can match against the config table at the
+        start of the cell. Nothing that identifies a file changes: the label is
+        a display string, the filename and ``pair_id`` still key the run.
+
+        Conflicts on label are still disambiguated rather than overwritten, as
+        a guard for ids that cannot be parsed into an ordinal.
 
         Overall counters:
           - failed            : validation failures only (matches errors list)
@@ -432,29 +440,44 @@ class DownloadAndCompareWorker(QThread):
           - download_failed   : pairs that failed before reaching validation
           - total_failed      : sum of the two, for display purposes
         """
+        # Keyed by the staged filename, which is the key the validator reports
+        # back. Both sides of a pair share it, so the left path name stands for
+        # the pair; the label is read off the same ``DownloadPair``.
         filename_to_info = {}
-        for pair_id, display_name, filename, _left, _right in session.iter_successful():
-            filename_to_info[filename] = (display_name, pair_id)
+        for result in session.successful:
+            pair = result.pair
+            filename_to_info[result.left_path.name] = (pair, pair.label)
 
         merged_files = {}
         for filename, result in validator_results.get("files", {}).items():
-            display_name, pair_id = filename_to_info.get(filename, (filename, filename))
-            key = self._dedup_key(merged_files, display_name, pair_id)
-            result["file"] = display_name
+            pair, label = filename_to_info.get(filename, (None, filename))
+            pair_id = pair.pair_id if pair is not None else filename
+            key = self._dedup_key(merged_files, label, pair_id)
+            result["file"] = label
             result["pair_id"] = pair_id
+            if pair is not None:
+                # Kept for the "Sites" column: the hosts are the only thing
+                # that distinguishes two feeds whose file names are equal.
+                result["left_url"] = pair.left_url
+                result["right_url"] = pair.right_url
+                result["left_name"] = pair.left_name
+                result["right_name"] = pair.right_name
             merged_files[key] = result
 
         for r in session.failed:
-            display_name = r.pair.display_name
-            pair_id = r.pair.pair_id
-            key = self._dedup_key(merged_files, display_name, pair_id)
+            pair = r.pair
+            label = pair.label
+            pair_id = pair.pair_id
+            key = self._dedup_key(merged_files, label, pair_id)
             merged_files[key] = {
                 "status": "download_failed",
-                "file": display_name,
+                "file": label,
                 "pair_id": pair_id,
                 "error": r.error,
-                "left_url": r.pair.left_url,
-                "right_url": r.pair.right_url,
+                "left_url": pair.left_url,
+                "right_url": pair.right_url,
+                "left_name": pair.left_name,
+                "right_name": pair.right_name,
                 "column_stats": {},
                 "summary": {},
             }
@@ -465,6 +488,12 @@ class DownloadAndCompareWorker(QThread):
                 key=lambda kv: kv[1].get("pair_id", ""),
             )
         )
+
+        # The validator logs under the staged filename, which leaves the user
+        # with a column of ``pair_0001.csv`` — the one identifier that says
+        # nothing about which feeds it belongs to. Relabelled here, where the
+        # session that produced those names is still in scope.
+        self._relabel_logs(validator_results, session)
 
         overall = dict(validator_results.get("overall", {}))
         validation_failed = overall.get("failed", 0)
@@ -479,11 +508,30 @@ class DownloadAndCompareWorker(QThread):
         return validator_results
 
     @staticmethod
-    def _dedup_key(existing: dict, display_name: str, pair_id: str) -> str:
-        """Return a unique key, appending pair_id on collision."""
-        if display_name not in existing:
-            return display_name
-        return f"{display_name} [{pair_id}]"
+    def _relabel_logs(validator_results: dict, session: DownloadSession) -> None:
+        """Swap staged filenames for pair labels in the debug log entries."""
+        by_filename = {
+            result.left_path.name: result.pair.label
+            for result in session.successful
+        }
+        if not by_filename:
+            return
+        for entry in validator_results.get("debug_logs") or []:
+            label = by_filename.get(entry.get("file", ""))
+            if label:
+                entry["file"] = label
+
+    @staticmethod
+    def _dedup_key(existing: dict, label: str, pair_id: str) -> str:
+        """Return a unique key, appending pair_id on collision.
+
+        The label already carries the ordinal, so a collision means two pairs
+        share an id that could not be parsed into one -- still not a reason to
+        let one result overwrite another.
+        """
+        if label not in existing:
+            return label
+        return f"{label} [{pair_id}]"
 
 
 # ---------------------------------------------------------------------------

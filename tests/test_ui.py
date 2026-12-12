@@ -216,16 +216,12 @@ def test_export_writes_expected_archive_members():
                 assert "Files.csv" in names, names
                 assert "Column_Match_Rates.csv" in names, names
                 assert "Debug_Log.csv" in names, names
-                assert any(n.startswith("Differences_") for n in names), names
+                assert any(n.startswith("diff_") for n in names), names
 
                 # Single-sided SKU detail: one file per side, header "SKU",
                 # and the body carries the raw (deduplicated) spellings.
-                only_base = [
-                    n for n in names if n.startswith("Only_Baseline_SKUs_")
-                ]
-                only_comp = [
-                    n for n in names if n.startswith("Only_Comparison_SKUs_")
-                ]
+                only_base = [n for n in names if n.startswith("only_baseline_")]
+                only_comp = [n for n in names if n.startswith("only_comparison_")]
                 assert only_base, names
                 assert only_comp, names
                 base_body = zf.read(only_base[0]).decode("utf-8-sig").splitlines()
@@ -236,16 +232,18 @@ def test_export_writes_expected_archive_members():
                 # its sets by where a SKU is *missing*, so the baseline list
                 # comes from ``missing_in_file2``; reading those keys by
                 # intuition silently swaps the two files.
-                from ui.main_window import _safe_filename
+                from ui.naming import export_stem
 
                 checked = 0
                 for display_name, pair in results["files"].items():
                     if pair.get("status") != "success":
                         continue
-                    safe = _safe_filename(display_name)
+                    # Same stem for all three per-pair files; these dicts carry
+                    # no pair_id, so the stem falls back to the display name.
+                    stem = export_stem(display_name)
                     for member, key in (
-                        (f"Only_Baseline_SKUs_{safe}.csv", "missing_in_file2"),
-                        (f"Only_Comparison_SKUs_{safe}.csv", "missing_in_file1"),
+                        (f"only_baseline_{stem}.csv", "missing_in_file2"),
+                        (f"only_comparison_{stem}.csv", "missing_in_file1"),
                     ):
                         if member not in names:
                             continue
@@ -255,12 +253,162 @@ def test_export_writes_expected_archive_members():
                         checked += 1
                 assert checked >= 2, (checked, names)
 
-                diff_name = next(n for n in names if n.startswith("Differences_"))
+                diff_name = next(n for n in names if n.startswith("diff_"))
                 header = zf.read(diff_name).decode("utf-8-sig").splitlines()[0]
                 assert header == "sku,column,Baseline,Comparison", header
 
+                # No display punctuation may reach the file names: ``#``,
+                # ``·`` and ``↔`` are legal on NTFS but need quoting in a shell.
+                for name in names:
+                    assert "#" not in name, name
+                    assert "·" not in name, name
+                    assert "↔" not in name, name
+
                 summary = zf.read("Summary.csv").decode("utf-8-sig")
                 assert "total_pairs" in summary
+    finally:
+        window.close()
+
+
+def test_pair_stem_is_compact_ascii_and_unique():
+    """``feed_feed_pair_0001``: names first, id last, nothing to quote."""
+    from ui.naming import export_stem, pair_stem
+
+    # Both sides are usually called the same thing; keep both, strip the
+    # extension once (the caller adds it back).
+    assert pair_stem("pair_0001", "feed.csv", "feed.csv") == "feed_feed_pair_0001"
+    assert (
+        pair_stem("pair_0002", "Baseline Nov.csv", "comparison-nov.csv")
+        == "Baseline_Nov_comparison-nov_pair_0002"
+    )
+
+    # Display punctuation and directory parts never reach the file name.
+    assert pair_stem("pair_0003", "#1 feed.csv", "#2 feed.csv") == (
+        "1_feed_2_feed_pair_0003"
+    )
+    assert pair_stem("pair_0003", "a ↔ b.csv", "c.csv") == "a_b_c_pair_0003"
+    assert pair_stem("pair_0004", "C:\\feeds\\nov feed.csv", "") == (
+        "nov_feed_pair_0004"
+    )
+
+    # No id means the compact form would collide across pairs, so it degrades
+    # to the sanitised display name instead of ``..._pair`` for every row.
+    assert export_stem("a vs b") == "a_vs_b"
+
+    # Truncation eats the names, never the id.
+    long_stem = pair_stem("pair_0005", "x" * 200, "y" * 200)
+    assert long_stem.endswith("_pair_0005"), long_stem
+    assert len(long_stem) <= 80, len(long_stem)
+
+    # ...and the cap holds even when the id is the absurdly long part: the
+    # budget is computed from the tail, it does not just hope for the best.
+    for id_length in (3, 9, 40, 71, 200, 500):
+        assert len(pair_stem("p" * id_length, "x" * 300, "y" * 300)) <= 80
+
+    # The fallback strips the extension of *both* sides, not just the last,
+    # otherwise it hands back a ``diff_...csv.csv``.
+    assert export_stem("site_a.csv vs site_b.csv") == "site_a_vs_site_b"
+
+
+def test_zip_name_folds_the_underscores_a_slash_leaves_behind():
+    """``Project A / Amazon EU`` must not become ``Project_A___Amazon_EU``.
+
+    A slash and the spaces on either side are replaced one by one, so the
+    separator arrives as three underscores.  Harmless, but it reads like a
+    broken name in a save dialog, so the runs are folded.
+    """
+    from ui.naming import safe_filename
+
+    assert (
+        safe_filename("Project A / Amazon EU") == "Project_A_Amazon_EU"
+    ), safe_filename("Project A / Amazon EU")
+    assert safe_filename("a__b") == "a_b"
+    # Still a single underscore where the caller put one on purpose, and the
+    # rest of the contract is untouched.
+    assert safe_filename("Nov feed.csv") == "Nov_feed.csv"
+    assert safe_filename("a:b/c") == "a_b_c"
+    assert safe_filename("") == "unnamed"
+    assert safe_filename("   ") == "unnamed"
+    # Strip here only works on underscores and only on the ends, so a name
+    # that is nothing but underscores is the one case it can empty out --
+    # hence the fallback above.  Dots are deliberately not filler here.
+    assert safe_filename("____") == "unnamed"
+    assert safe_filename("...") == "..."
+    # Nothing resembling a path separator survives, so a hostile label cannot
+    # climb out of the directory the zip is written to.
+    assert "/" not in safe_filename("../../etc/passwd")
+    assert "\\" not in safe_filename("..\\..\\windows")
+
+
+def test_export_disambiguates_two_pairs_that_slug_to_the_same_name():
+    """A pair without an id is named after its display name, which can collide.
+
+    Without the guard in the exporter the second write lands on the first
+    one's file name and that pair silently disappears from the report.
+    """
+    _app()
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        diff_csv = _temp_root() / "diff.csv"
+        diff_csv.write_text(
+            "sku,column,Baseline,Comparison\n1,title,a,b\n", encoding="utf-8"
+        )
+        results = {
+            "files": {
+                "a b": {"status": "success", "diff_csv_path": str(diff_csv)},
+                "a_b": {"status": "success", "diff_csv_path": str(diff_csv)},
+            },
+            "overall": {},
+            "site1_label": "",
+            "site2_label": "",
+        }
+        window._current_results = results
+        window.results_panel.render(results)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "report.zip"
+            window._export_to_zip(str(target), results)
+            names = zipfile.ZipFile(target).namelist()
+
+        diffs = sorted(n for n in names if n.startswith("diff_"))
+        assert diffs == ["diff_a_b.csv", "diff_a_b_2.csv"], diffs
+    finally:
+        window.close()
+
+
+def test_report_names_per_pair_files_by_file_then_pair_id():
+    """Every per-pair member shares one stem: ``<kind>_<l>_<r>_<pair_id>.csv``."""
+    import re
+
+    _app()
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        results = _results()
+        for number, result in enumerate(results["files"].values(), start=1):
+            result["pair_id"] = f"pair_{number:04d}"
+            result["left_name"] = result["right_name"] = "feed.csv"
+        window._current_results = results
+        window.results_panel.render(results)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "report.zip"
+            window._export_to_zip(str(target), results)
+            names = set(zipfile.ZipFile(target).namelist())
+
+        diff_re = re.compile(r"^diff_feed_feed_pair_\d{4}\.csv$")
+        sku_re = re.compile(r"^only_(baseline|comparison)_feed_feed_pair_\d{4}\.csv$")
+        diffs = [n for n in names if n.startswith("diff_")]
+        skus = [n for n in names if n.startswith("only_")]
+        assert diffs, names
+        assert skus, names
+        for name in diffs:
+            assert diff_re.match(name), name
+        for name in skus:
+            assert sku_re.match(name), name
     finally:
         window.close()
 
@@ -1208,7 +1356,7 @@ def test_differences_tab_scopes_to_a_single_pair():
     panel.render(results)
 
     combo = panel.diff_scope_combo
-    pair_names = [name for name, _path in panel.get_diff_paths()]
+    pair_names = [name for name, _path, _stem in panel.get_diff_paths()]
     assert combo.count() == len(pair_names) + 1  # "All pairs" + each
     assert combo.itemText(0) == "All pairs"
 
@@ -1259,3 +1407,137 @@ def test_differences_tab_hides_the_picker_for_a_single_pair():
     assert panel.diff_scope_combo.count() == 1
     assert not panel.diff_scope_combo.isEnabled()
     panel.deleteLater()
+
+
+# ---------------------------------------------------------------------------
+# Pair labelling
+# ---------------------------------------------------------------------------
+# The downloader gives both sides of a pair the same file name and stages them
+# under an internal id (``pair_0001.csv``). Those two facts are what make a
+# multi-pair run hard to read, and fixing them is a display concern only: the
+# filenames, the ``pair_id`` and the validator's filename-intersection pairing
+# are untouched. These tests pin the display side and, just as importantly,
+# pin that the keys underneath did not move.
+
+
+def _fake_session(count: int, name: str = "feed.csv"):
+    """``count`` pairs that all share one file name, as a real run would."""
+    from core.models import (
+        DownloadPair,
+        DownloadResult,
+        DownloadSession,
+        PairSource,
+    )
+
+    pairs, results = [], []
+    for n in range(1, count + 1):
+        pair = DownloadPair(
+            f"pair_{n:04d}",
+            name,
+            f"https://site{n}.example.com/export/{name}",
+            name,
+            f"https://other{n}.example.com/export/{name}",
+        )
+        pairs.append(pair)
+        results.append(
+            DownloadResult(
+                pair=pair,
+                success=True,
+                left_path=Path(f"left/pair_{n:04d}.csv"),
+                right_path=Path(f"right/pair_{n:04d}.csv"),
+            )
+        )
+    return DownloadSession(source=PairSource.MANUAL, pairs=pairs, results=results)
+
+
+def test_pair_label_leads_with_the_ordinal():
+    """``#1`` first: the eye lands on the left edge, not on a suffix."""
+    from core.models import DownloadPair
+
+    pair = DownloadPair("pair_0002", "feed.csv", "https://a/x", "feed.csv", "https://b/y")
+    assert pair.ordinal == "#2"
+    assert pair.label == "#2 · feed.csv ↔ feed.csv"
+    # The bare names are still available, and unchanged.
+    assert pair.display_name == "feed.csv vs feed.csv"
+
+    # An id that is not of the usual shape still gets a label rather than an
+    # exception: the downloader owns id generation, not this property.
+    odd = DownloadPair("custom", "a.csv", "u", "b.csv", "v")
+    assert odd.ordinal == "#custom"
+
+
+def test_merge_results_keys_by_label_and_keeps_filenames_intact():
+    """Three same-named pairs must be distinguishable, and still pairable."""
+    from ui.workers import DownloadAndCompareWorker
+
+    session = _fake_session(3)
+    validator_results = {
+        "files": {
+            f"pair_{n:04d}.csv": {
+                "status": "success",
+                "summary": {},
+                "column_stats": {},
+                "debug_logs": [],
+            }
+            for n in range(1, 4)
+        },
+        "overall": {"failed": 0},
+        "debug_logs": [
+            {"time": "10:00:00", "category": "INFO", "file": "pair_0002.csv",
+             "message": "START PROCESSING"},
+            {"time": "10:00:01", "category": "INFO", "file": "SYSTEM",
+             "message": "unchanged"},
+        ],
+    }
+
+    worker = DownloadAndCompareWorker.__new__(DownloadAndCompareWorker)
+    merged = worker._merge_results(validator_results, session)
+
+    labels = list(merged["files"])
+    assert labels == [
+        "#1 · feed.csv ↔ feed.csv",
+        "#2 · feed.csv ↔ feed.csv",
+        "#3 · feed.csv ↔ feed.csv",
+    ], labels
+    # No internal id is smuggled into the visible name, and no suffix is
+    # needed to make it unique.
+    assert not any("pair_000" in label for label in labels), labels
+    assert len(set(labels)) == 3
+
+    # The key the pipeline actually uses did not move: results still carry
+    # pair_id, and each entry still knows which staged file produced it.
+    assert [r["pair_id"] for r in merged["files"].values()] == [
+        "pair_0001",
+        "pair_0002",
+        "pair_0003",
+    ]
+    assert all(r["left_url"] for r in merged["files"].values())
+
+    # The log column is relabelled too; SYSTEM lines are left alone.
+    logs = merged["debug_logs"]
+    assert logs[0]["file"] == "#2 · feed.csv ↔ feed.csv", logs[0]
+    assert logs[1]["file"] == "SYSTEM", logs[1]
+
+
+def test_report_exports_column_structure_as_one_file():
+    """The Column Structure tab travels with the report, as a single CSV."""
+    _app()
+    from ui.main_window import MainWindow
+
+    window = MainWindow()
+    try:
+        results = _results()
+        window._current_results = results
+        window.results_panel.render(results)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "report.zip"
+            window._export_to_zip(str(target), results)
+
+            with zipfile.ZipFile(target) as zf:
+                assert "Column_Structure.csv" in zf.namelist(), zf.namelist()
+                body = zf.read("Column_Structure.csv").decode("utf-8-sig")
+                header = body.splitlines()[0]
+                assert header == "File,Pair_ID,Side,Column_Count,Columns", header
+    finally:
+        window.close()

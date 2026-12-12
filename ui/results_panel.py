@@ -31,6 +31,7 @@ always present in the exported report.
 import csv
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont
@@ -51,6 +52,7 @@ from PySide6.QtWidgets import (
 
 from .delegates import BadgeDelegate
 from .format import format_percent
+from .naming import export_stem
 from .theme import DANGER, SUCCESS, TEXT_SECONDARY, WARNING, status_style
 
 DIFF_PREVIEW_LIMIT = 100
@@ -111,6 +113,29 @@ def _missing_columns_tooltip(only_f1: list, only_f2: list) -> str:
     return _elide(text, MAX_TOOLTIP_CHARS)
 
 
+def _host(url: str) -> str:
+    """Host part of a URL, or "" — never raises on malformed input."""
+    if not url:
+        return ""
+    try:
+        return urlparse(url).hostname or ""
+    except Exception:
+        return ""
+
+
+def _sites_label(result: dict) -> str:
+    """``a.example.com ↔ b.example.com`` for a downloaded pair.
+
+    Falls back to the pair id when a result carries no URLs, so the column is
+    never blank in its own right.
+    """
+    left = _host(result.get("left_url", ""))
+    right = _host(result.get("right_url", ""))
+    if left and right:
+        return f"{left} ↔ {right}"
+    return left or right or result.get("pair_id", "")
+
+
 class ResultsPanel(QWidget):
     """Renders merged validator results; exposes diff CSV paths for export."""
 
@@ -118,7 +143,7 @@ class ResultsPanel(QWidget):
         super().__init__(parent)
         self.setObjectName("ResultsPanel")
         self._results: Optional[dict] = None
-        self._diff_csv_paths: List[Tuple[str, str]] = []
+        self._diff_csv_paths: List[Tuple[str, str, str]] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -233,10 +258,15 @@ class ResultsPanel(QWidget):
         # These two columns hold SKUs present on one side only. "Miss F2"
         # read as "F2 is missing"; "Only in Baseline" states which side the
         # SKUs are on, and keeps the header order matching the data order.
+        #
+        # "File" starts with the pair ordinal ("#1 · feed.csv ↔ feed.csv").
+        # The downloader gives both sides the same name, so a table of pairs
+        # would otherwise be a column of identical strings, distinguishable
+        # only by a suffix at the far right — past where the eye lands.
         self.file_table.setHorizontalHeaderLabels(
             [
                 "File",
-                "Pair",
+                "Sites",
                 "Status",
                 "SKU Column / Error",
                 "Baseline Rows",
@@ -245,15 +275,22 @@ class ResultsPanel(QWidget):
                 "Differences",
                 "Only in Baseline",
                 "Only in Comparison",
-                "Missing Cols",
+                "Missing",
             ]
         )
         self._configure_table(self.file_table, stretch_column=0)
+        sites_header = self.file_table.horizontalHeaderItem(1)
+        if sites_header is not None:
+            sites_header.setToolTip(
+                "Hosts the two feeds were downloaded from. Hidden for local "
+                "folder runs, where the files are named by the user."
+            )
         missing_header = self.file_table.horizontalHeaderItem(10)
         if missing_header is not None:
             missing_header.setToolTip(
-                "Columns present on one side only (excluding the SKU column "
-                "and excluded columns). Hover a cell for the full list."
+                "Columns present on one side only, excluding the SKU column "
+                "and excluded columns. The full list is on the Column "
+                "Structure tab and in Column_Structure.csv in the report."
             )
         self.tabs.addTab(self.file_table, "Files")
 
@@ -410,8 +447,13 @@ class ResultsPanel(QWidget):
         self.log_text.setPlainText(traceback_text)
         self.tabs.setCurrentIndex(TAB_SUMMARY)
 
-    def get_diff_paths(self) -> List[Tuple[str, str]]:
-        """Return [(display_name, diff_csv_path), ...] for report export."""
+    def get_diff_paths(self) -> List[Tuple[str, str, str]]:
+        """Return [(display_name, diff_csv_path, export_stem), ...] for export.
+
+        The stem is computed here because this is the only place that still has
+        the result dict in hand (``pair_id`` plus both file names); the export
+        itself only sees the path.
+        """
         return list(self._diff_csv_paths)
 
     # ------------------------------------------------------------------
@@ -744,14 +786,24 @@ class ResultsPanel(QWidget):
         )
         self.file_table.setRowCount(len(files))
 
+        # Local-folder runs have no URLs, and a column that is empty in every
+        # row reads as a defect; the hosts are only meaningful for downloads.
+        has_sites = any(r.get("left_url") or r.get("right_url") for r in files.values())
+        self.file_table.setColumnHidden(1, not has_sites)
+
         for row, (display_name, result) in enumerate(files.items()):
             name_item = QTableWidgetItem(display_name)
             name_item.setToolTip(display_name)
             self.file_table.setItem(row, 0, name_item)
 
-            pair_item = QTableWidgetItem(result.get("pair_id", ""))
-            pair_item.setForeground(QColor(TEXT_SECONDARY))
-            self.file_table.setItem(row, 1, pair_item)
+            if has_sites:
+                sites = _sites_label(result)
+                sites_item = QTableWidgetItem(sites)
+                sites_item.setForeground(QColor(TEXT_SECONDARY))
+                sites_item.setToolTip(
+                    f"{result.get('left_url', '')}\n{result.get('right_url', '')}".strip()
+                )
+                self.file_table.setItem(row, 1, sites_item)
 
             status = result.get("status", "error")
             if status == "success":
@@ -807,7 +859,18 @@ class ResultsPanel(QWidget):
 
                 diff_path = result.get("diff_csv_path")
                 if diff_path and Path(diff_path).exists():
-                    self._diff_csv_paths.append((display_name, diff_path))
+                    self._diff_csv_paths.append(
+                        (
+                            display_name,
+                            diff_path,
+                            export_stem(
+                                display_name,
+                                result.get("pair_id", ""),
+                                result.get("left_name", ""),
+                                result.get("right_name", ""),
+                            ),
+                        )
+                    )
 
             elif status == "skipped":
                 status_item = QTableWidgetItem("Skipped")
@@ -928,15 +991,15 @@ class ResultsPanel(QWidget):
 
         self._apply_diff_scope()
 
-    def _build_diff_scopes(self) -> List[Tuple[str, List[Tuple[str, str]]]]:
+    def _build_diff_scopes(self) -> List[Tuple[str, List[Tuple[str, str, str]]]]:
         """The aggregate first, then one entry per pair that has a diff file."""
         if not self._diff_csv_paths:
             return []
-        scopes: List[Tuple[str, List[Tuple[str, str]]]] = []
+        scopes: List[Tuple[str, List[Tuple[str, str, str]]]] = []
         if len(self._diff_csv_paths) > 1:
             scopes.append(("All pairs", list(self._diff_csv_paths)))
-        for display_name, diff_path in self._diff_csv_paths:
-            scopes.append((display_name, [(display_name, diff_path)]))
+        for display_name, diff_path, stem in self._diff_csv_paths:
+            scopes.append((display_name, [(display_name, diff_path, stem)]))
         return scopes
 
     def _apply_diff_scope(self) -> None:
@@ -947,7 +1010,7 @@ class ResultsPanel(QWidget):
         label, paths = self._diff_scopes[index]
 
         preview_rows: List[List[str]] = []
-        for display_name, diff_path in paths:
+        for display_name, diff_path, _stem in paths:
             if len(preview_rows) >= DIFF_PREVIEW_LIMIT:
                 break
             try:

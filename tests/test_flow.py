@@ -129,7 +129,7 @@ def test_file_mode_run_end_to_end():
             names = set(zf.namelist())
             assert "Summary.csv" in names, names
             assert "Files.csv" in names, names
-            assert any(n.startswith("Differences_") for n in names), names
+            assert any(n.startswith("diff_") for n in names), names
             summary = zf.read("Summary.csv").decode("utf-8-sig")
             assert "total_pairs" in summary
     finally:

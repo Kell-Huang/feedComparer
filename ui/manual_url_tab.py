@@ -77,6 +77,25 @@ def _infer_name_from_url(url: str, fallback_index: int) -> str:
     return f"url_{fallback_index}"
 
 
+def _host_from_url(url: str) -> str:
+    """The host a feed came from, or "" when the URL has none."""
+    try:
+        return urlparse(url).hostname or ""
+    except Exception:
+        return ""
+
+
+def _node_label(url: str, index: int) -> str:
+    """``1 · feed.csv`` — the position first, then the file name.
+
+    Two URLs routinely end in the same file name (both sites export
+    ``feed.csv``), and the canvas chip then reads the same for both. The
+    number is what makes it distinguishable, and it is the same number the
+    pair table and the results table show.
+    """
+    return f"{index + 1} · {_infer_name_from_url(url, index + 1)}"
+
+
 def _dedupe(values: List[str]) -> List[str]:
     """Drop repeats while keeping the order the user pasted them in."""
     seen = set()
@@ -217,7 +236,7 @@ class ManualUrlTab(QWidget):
         self.pair_table = QTableWidget(0, 5)
         self.pair_table.setObjectName("pairTable")
         self.pair_table.setHorizontalHeaderLabels(
-            ["Pair ID", "Left (Baseline)", "↔", "Right (Comparison)", ""]
+            ["Pair", "Baseline File", "↔", "Comparison File", ""]
         )
         self.pair_table.verticalHeader().setVisible(False)
         self.pair_table.verticalHeader().setDefaultSectionSize(_PAIR_ROW_HEIGHT)
@@ -226,7 +245,8 @@ class ManualUrlTab(QWidget):
         self.pair_table.setMinimumHeight(_PAIR_TABLE_MIN_HEIGHT)
         header = self.pair_table.horizontalHeader()
         header.setStretchLastSection(False)
-        self.pair_table.setColumnWidth(0, 90)
+        # The ordinal is a label, not an id: it only has to fit "#12".
+        self.pair_table.setColumnWidth(0, 58)
         self.pair_table.setColumnWidth(2, 36)
         self.pair_table.setColumnWidth(4, 110)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -366,14 +386,8 @@ class ManualUrlTab(QWidget):
             )
 
         self.canvas.set_model(
-            [
-                _infer_name_from_url(url, index + 1)
-                for index, url in enumerate(self._left_nodes)
-            ],
-            [
-                _infer_name_from_url(url, index + 1)
-                for index, url in enumerate(self._right_nodes)
-            ],
+            [_node_label(url, index) for index, url in enumerate(self._left_nodes)],
+            [_node_label(url, index) for index, url in enumerate(self._right_nodes)],
             self._links,
         )
         # With nothing to show, the view switch would be a dead control.
@@ -386,12 +400,18 @@ class ManualUrlTab(QWidget):
     def _render_pairs(self) -> None:
         self.pair_table.setRowCount(len(self._pairs))
         for row, pair in enumerate(self._pairs):
-            self.pair_table.setItem(row, 0, QTableWidgetItem(pair.pair_id))
-            self.pair_table.setItem(row, 1, QTableWidgetItem(pair.left_name))
+            ordinal_item = QTableWidgetItem(pair.ordinal)
+            ordinal_item.setToolTip(pair.pair_id)
+            self.pair_table.setItem(row, 0, ordinal_item)
+            self.pair_table.setItem(
+                row, 1, self._file_item(pair.left_name, pair.left_url)
+            )
             arrow = QTableWidgetItem("↔")
             arrow.setTextAlignment(Qt.AlignCenter)
             self.pair_table.setItem(row, 2, arrow)
-            self.pair_table.setItem(row, 3, QTableWidgetItem(pair.right_name))
+            self.pair_table.setItem(
+                row, 3, self._file_item(pair.right_name, pair.right_url)
+            )
             if self.pair_status.active:
                 # The last column doubles as a live status column while a run
                 # is in progress; the Remove buttons come back afterwards.
@@ -407,6 +427,20 @@ class ManualUrlTab(QWidget):
         self.pair_count_label.setText(
             f"{len(self._pairs)} pair" + ("" if len(self._pairs) == 1 else "s")
         )
+
+    @staticmethod
+    def _file_item(name: str, url: str) -> QTableWidgetItem:
+        """A file cell that also says which site it came from.
+
+        The two columns are headed Baseline / Comparison, but with both feeds
+        exporting ``feed.csv`` that is all the table said — the host is the
+        only part of the URL that identifies the feed, so it travels in the
+        cell. The full URL stays in the tooltip.
+        """
+        host = _host_from_url(url)
+        item = QTableWidgetItem(f"{name}  ·  {host}" if host else name)
+        item.setToolTip(url or name)
+        return item
 
     def _remove_pair(self, row: int) -> None:
         if self._is_running:

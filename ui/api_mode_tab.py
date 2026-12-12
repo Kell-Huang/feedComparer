@@ -276,7 +276,7 @@ class ApiModeTab(QWidget):
         self.pair_table = QTableWidget(0, 5)
         self.pair_table.setObjectName("pairTable")
         self.pair_table.setHorizontalHeaderLabels(
-            ["Pair ID", "Left (Baseline)", "↔", "Right (Comparison)", ""]
+            ["Pair", "Baseline Channel", "↔", "Comparison Channel", ""]
         )
         self.pair_table.verticalHeader().setVisible(False)
         self.pair_table.verticalHeader().setDefaultSectionSize(_PAIR_ROW_HEIGHT)
@@ -285,7 +285,8 @@ class ApiModeTab(QWidget):
         self.pair_table.setMinimumHeight(_PAIR_TABLE_MIN_HEIGHT)
         header = self.pair_table.horizontalHeader()
         header.setStretchLastSection(False)
-        self.pair_table.setColumnWidth(0, 90)
+        # The ordinal is a label, not an id: it only has to fit "#12".
+        self.pair_table.setColumnWidth(0, 58)
         self.pair_table.setColumnWidth(2, 36)
         self.pair_table.setColumnWidth(4, 110)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -840,7 +841,9 @@ class ApiModeTab(QWidget):
         can_edit = not self._is_running and self._pending_channel_fetches == 0
         self.pair_table.setRowCount(len(self._pairs))
         for row, pair in enumerate(self._pairs):
-            self.pair_table.setItem(row, 0, QTableWidgetItem(pair.pair_id))
+            ordinal_item = QTableWidgetItem(pair.ordinal)
+            ordinal_item.setToolTip(pair.pair_id)
+            self.pair_table.setItem(row, 0, ordinal_item)
             self.pair_table.setItem(row, 1, QTableWidgetItem(pair.left_name))
             arrow = QTableWidgetItem("↔")
             arrow.setTextAlignment(Qt.AlignCenter)
