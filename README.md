@@ -55,6 +55,7 @@ core/                business logic, no Qt imports
   downloader.py      concurrent downloader with byte-level progress
   normalizer.py      SKU normalization
   sku_detector.py    SKU column auto-detection
+  tempdirs.py        temp directory lifecycle (create / remove / sweep)
   models.py progress.py logger.py
 ui/                  PySide6 widgets
   main_window.py     window, tabs, action bar, export
@@ -99,3 +100,12 @@ in your editor.
   column, the internal alignment key, and excluded keywords.
 - Excluded column keywords default to `stock, price`, editable on the Settings
   tab; changes apply to the next run, not to one in flight.
+
+## Temporary files
+
+Large feeds are staged to Parquet under `%TEMP%` (one `feed_stage_*` directory
+per pair, `feed_validator_diffs_*` for the diff CSVs), and downloads land in
+`%TEMP%\feed_validator\run_*`. All of it is removed when a run ends and when the
+window closes; a run that was killed before it could clean up is swept at the
+next start-up, which removes these directories once they are an hour old.
+Nothing outside those names is touched.

@@ -11,7 +11,7 @@ from pathlib import Path
 import make_test_data as gen
 import polars as pl
 
-from core.columns import FrameSource
+from core.columns import FrameSource, ParquetSource, densify
 from core.logger import DebugLogger
 from core.normalizer import SKUNormalizer
 from core.reader import FileReader, _CSV_CHUNK_ROWS
@@ -70,6 +70,14 @@ def test_normalizer_vectorized_matches_reference():
         "000",
         "1000",
         "-0012",
+        # Signed zeros: the numeric rules strip the sign along with the zeros
+        # (``-000`` is "0", not "-"), and the vectorised path used to emit a
+        # bare "-" for the decimal forms.
+        "-000",
+        "-000.0",
+        "-00.00",
+        "000.000",
+        "0001.000",
         "1,234",
         "a\u2013b",
         None,
@@ -891,18 +899,157 @@ def test_staged_parts_are_deleted_after_a_pair():
     assert not leftover
 
 
-def test_column_groups_cover_every_column_once():
-    columns = [f"c{i}" for i in range(40)]
+def test_densify_merges_chunks_without_changing_values():
+    """A chunked read must compare exactly like a single-chunk one.
 
-    # A feed small enough to fit the budget keeps the old single-pass shape.
-    assert FastBatchValidator._column_groups(columns, 1_000) == [columns]
-    assert FastBatchValidator._column_groups([], 1_000) == []
+    The diff gathers every compared column out of the frame it was handed; a
+    CSV read hands back one chunk per morsel, and gathering across chunk
+    boundaries measured ~5x slower, so the sources densify on the way out.
+    """
+    frame = pl.DataFrame({"a": ["x", "y", "z"], "b": [1, 2, 3]})
+    chunked = pl.concat([frame.slice(0, 2), frame.slice(2)], rechunk=False)
+    assert chunked.n_chunks() > 1
 
-    # A feed that does not fit is split, in order, with nothing dropped.
-    groups = FastBatchValidator._column_groups(columns, 1_000_000)
-    assert len(groups) > 1
-    assert [c for group in groups for c in group] == columns
-    assert max(len(group) for group in groups) == 4  # 96 MB / (1M * 24 B)
+    merged = densify(chunked)
+    assert merged.n_chunks() == 1
+    assert merged.equals(chunked)
+
+
+def test_digest_equality_matches_text_equality():
+    """A digest is only useful if equal keys mean equal text.
+
+    The comparison is defined on the string form, so the digest must be taken
+    of ``cast(String)``: an Int64 ``1`` and a String ``"1"`` are the same cell,
+    and Parquet stores them differently. NaN and null must never collide with
+    a value, which is why emptiness travels beside the hash instead of inside
+    it.
+    """
+    left = pl.DataFrame(
+        {"v": ["a", "", None, "4", "x", "2.5"]},
+        schema_overrides={"v": pl.String},
+    )
+    right = pl.DataFrame({"v": [1, 2, 3, 4, 5, 6]}, schema_overrides={"v": pl.Int64})
+
+    src_left = FrameSource(left)
+    src_right = FrameSource(right)
+    hla, hlb, e_left = src_left.digest("v")
+    hra, hrb, e_right = src_right.digest("v")
+
+    # "" and None are both empty, and both are empty on one side only here.
+    assert e_left.to_list() == [False, True, True, False, False, False]
+    assert e_right.to_list() == [False, False, False, False, False, False]
+
+    same = (hla == hra) & (hlb == hrb)
+    # "4" == cast(4), everything else differs.
+    assert same.to_list() == [False, False, False, True, False, False]
+
+    # The same text on both sides hashes identically.
+    twin = FrameSource(pl.DataFrame({"v": ["a", "", None, "4", "x", "2.5"]}))
+    ta, tb, te = twin.digest("v")
+    assert ((hla == ta) & (hlb == tb)).to_list() == [True] * 6
+    assert te.to_list() == [False, True, True, False, False, False]
+
+
+def test_parquet_source_values_return_the_requested_order():
+    """Aligned positions are a permutation, so the fetch must not reorder them.
+
+    Reading is done over sorted row ranges and scattered back; getting that
+    inversion wrong would silently pair every row with the wrong comparison
+    value, which is the one failure mode a diff tool cannot detect downstream.
+    """
+    frame = pl.DataFrame(
+        {"sku": [f"k{i}" for i in range(500)], "v": [str(i) for i in range(500)]}
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "part.parquet"
+        frame.write_parquet(path, row_group_size=64)
+        source = ParquetSource([path], tmp)
+
+        assert source.height == 500
+        # Unordered, duplicated, and straddling several row windows.
+        positions = [499, 0, 250, 3, 128, 64, 400, 3]
+        got = source.values("v", positions)
+        assert got.to_list() == [str(p) for p in positions]
+
+        # An all-rows request and an empty one must both behave.
+        assert source.values("v", list(range(500))).to_list() == [
+            str(i) for i in range(500)
+        ]
+        assert source.values("v", []).len() == 0
+
+        # The digest is in source order and agrees with the frame.
+        ha, hb, empty = source.digest("v")
+        ref_a, ref_b, ref_empty = FrameSource(frame).digest("v")
+        assert (ha == ref_a).all()
+        assert (hb == ref_b).all()
+        assert (empty == ref_empty).all()
+
+
+def test_staged_and_in_memory_diff_agree():
+    """The Parquet path and the frame path must produce the same stats and file."""
+    frame1 = pl.DataFrame(
+        {
+            "sku": ["1", "2", "3", "4"],
+            "v": ["a", "100", None, "x"],
+            "w": ["p", "q", "r", "s"],
+        }
+    )
+    frame2 = pl.DataFrame(
+        {
+            "sku": ["1", "2", "3", "4"],
+            "v": ["a", "100.0", "y", "x"],
+            "w": ["p", "Q", "r", "s"],
+        }
+    )
+    rows = pl.Series("r", [0, 1, 2, 3], dtype=pl.UInt32)
+    sku = frame1["sku"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d1 = Path(tmp) / "a.parquet"
+        d2 = Path(tmp) / "b.parquet"
+        frame1.write_parquet(d1)
+        frame2.write_parquet(d2)
+
+        in_memory = ColumnMatchStats.calculate(
+            frame1, frame2, ["v", "w"], rows1=rows, rows2=rows, sku=sku
+        )
+        staged = ColumnMatchStats.diff_sources(
+            ParquetSource([d1], tmp),
+            ParquetSource([d2], tmp),
+            ["v", "w"],
+            rows1=rows,
+            rows2=rows,
+            sku=sku,
+        )
+
+        for col in ("v", "w"):
+            assert staged[col] == in_memory[col]
+
+        path_a = Path(tmp) / "a.csv"
+        path_b = Path(tmp) / "b.csv"
+        for path, fn in ((path_a, "frame"), (path_b, "staged")):
+            with ColumnMatchStats.DiffWriter(path) as writer:
+                if fn == "frame":
+                    ColumnMatchStats.calculate(
+                        frame1,
+                        frame2,
+                        ["v", "w"],
+                        writer=writer,
+                        rows1=rows,
+                        rows2=rows,
+                        sku=sku,
+                    )
+                else:
+                    ColumnMatchStats.diff_sources(
+                        ParquetSource([d1], tmp),
+                        ParquetSource([d2], tmp),
+                        ["v", "w"],
+                        writer=writer,
+                        rows1=rows,
+                        rows2=rows,
+                        sku=sku,
+                    )
+        assert path_a.read_bytes() == path_b.read_bytes()
 
 
 def test_streamed_xml_matches_the_in_memory_parser():
@@ -989,3 +1136,517 @@ def test_lenient_file_and_byte_parsers_agree():
 
     assert from_path.equals(from_bytes)
     assert from_path.height == 3
+
+
+def test_chunked_stage_matches_the_streaming_engine():
+    """Both staging parsers must build the same table, in the same order.
+
+    The streaming engine is the default for large CSV; the chunked stdlib
+    parser is the fallback for files it refuses. They are two independent
+    implementations, so a difference here would make a pair's result depend
+    on which one happened to read it.
+    """
+    content = (
+        "sku,title,price,title\n"
+        '1,"Laptop, 15""",10,first\n'
+        '2,"multi\nline",,second\n'
+        "\n"
+        "3,plain,30,third\n"
+    )
+    reader = FileReader(DebugLogger())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "feed.csv"
+        path.write_text(content, encoding="utf-8")
+
+        sink_dir = Path(tmp) / "sink"
+        sink_dir.mkdir()
+        sink_parts = reader._stage_csv_sink(path, "feed.csv", sink_dir)
+        assert sink_parts  # a well-formed file must not fall back
+
+        chunk_dir = Path(tmp) / "chunk"
+        chunk_dir.mkdir()
+        chunk_parts = reader._stage_csv_chunked(path, "feed.csv", chunk_dir)
+
+        sunk = pl.read_parquet([str(p) for p in sink_parts])
+        chunked = pl.read_parquet([str(p) for p in chunk_parts])
+
+    assert sunk.columns == chunked.columns
+    # Three data rows plus the blank line, which both parsers keep as an
+    # empty row rather than dropping.
+    assert sunk.height == chunked.height == 4
+    # The engine reports an empty cell as null and the stdlib reader as "";
+    # the diff layer treats them as the same emptiness, so compare them that
+    # way rather than pretending the two parsers agree on representation.
+    assert sunk.with_columns(pl.all().fill_null("")).equals(
+        chunked.with_columns(pl.all().fill_null(""))
+    )
+    # A header repeated on both paths is renamed identically.
+    assert sunk.columns[3] == "title_duplicated_0"
+
+
+def test_chunk_bytes_bounds_a_wide_row_chunk():
+    """Wide rows must split by size, not only by row count.
+
+    A row cap is meaningless when rows differ in width by orders of magnitude:
+    200k rows of a narrow feed is a few MB, the same count of a catalogue feed
+    with multi-KB descriptions is gigabytes. The byte budget is what keeps a
+    staged part bounded, so a chunk of 60 wide rows under a small budget has to
+    come out as several frames -- while the rows themselves survive unchanged.
+    """
+    from core.reader import _csv_frames
+
+    width = 4000
+    rows = 60
+    content = "sku,description\n" + "".join(
+        f"{i},{'x' * width}\n" for i in range(rows)
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "wide.csv"
+        path.write_text(content, encoding="utf-8")
+        with open(path, "r", encoding="utf-8", newline="") as fh:
+            header, frames = _csv_frames(fh, ",", 1_000_000, chunk_bytes=20_000)
+            chunks = list(frames)
+
+    assert header == ["sku", "description"]
+    assert len(chunks) > 1, "a byte budget that never splits is not a budget"
+    # Every chunk stayed within the budget apart from the row that crossed it.
+    for chunk in chunks[:-1]:
+        assert chunk.height * width <= 20_000 + width
+    total = pl.concat(chunks)
+    assert total.height == rows
+    assert total["description"].str.len_chars().max() == width
+    assert total["sku"].to_list() == [str(i) for i in range(rows)]
+
+
+def test_unparseable_csv_falls_back_to_the_chunked_stage():
+    """A feed the strict reader rejects must still be staged, not fail."""
+    content = (
+        "sku,title,price\n"
+        '1,ok,10\n'
+        '2,unbalanced "quote,20\n'
+    )
+    reader = FileReader(DebugLogger())
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dirty.csv"
+        path.write_text(content, encoding="utf-8")
+
+        sink_dir = Path(tmp) / "sink"
+        sink_dir.mkdir()
+        assert reader._stage_csv_sink(path, "dirty.csv", sink_dir) is None
+        # The refused attempt must not leave a half-written part behind.
+        assert not list(sink_dir.iterdir())
+
+        parts = reader._stage_csv_stream(path, "dirty.csv", sink_dir)
+        staged = pl.read_parquet([str(p) for p in parts])
+    assert staged.height == 2
+    assert staged["sku"].to_list() == ["1", "2"]
+
+
+def test_capped_sink_child_stages_clean_and_refuses_dirty():
+    """The capped child must reach the same verdict as the inline attempt."""
+    import core.reader as reader_mod
+
+    saved = (
+        reader_mod._SINK_CHILD_MIN_BYTES,
+        reader_mod._SINK_CHILD_CAP_MIN,
+    )
+    # Force the child path on a tiny input without letting the cap bite: this
+    # test is about the plumbing, not about an abort.
+    reader_mod._SINK_CHILD_MIN_BYTES = 1
+    reader_mod._SINK_CHILD_CAP_MIN = 256 * 1024 * 1024
+    reader = FileReader(DebugLogger())
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = Path(tmp) / "clean.csv"
+            clean.write_text("sku,title\n1,ok\n2,fine\n", encoding="utf-8")
+            clean_dir = Path(tmp) / "clean_parts"
+            clean_dir.mkdir()
+            parts = reader._stage_csv_sink(clean, "clean.csv", clean_dir)
+            assert parts is not None, "the child refused a file the engine can read"
+            assert pl.read_parquet([str(p) for p in parts]).height == 2
+
+            dirty = Path(tmp) / "dirty.csv"
+            dirty.write_text(
+                'sku,title\n1,ok\n2,unbalanced "quote\n', encoding="utf-8"
+            )
+            dirty_dir = Path(tmp) / "dirty_parts"
+            dirty_dir.mkdir()
+            assert reader._stage_csv_sink(dirty, "dirty.csv", dirty_dir) is None
+            # Neither a half-written part nor a stray temp file may survive.
+            assert not list(dirty_dir.iterdir())
+    finally:
+        (
+            reader_mod._SINK_CHILD_MIN_BYTES,
+            reader_mod._SINK_CHILD_CAP_MIN,
+        ) = saved
+
+
+def test_sink_cap_only_applies_to_large_inputs():
+    """The cap is off below the threshold and scales with the file above it."""
+    import os
+
+    import core.reader as reader_mod
+
+    size = reader_mod._SINK_CHILD_MIN_BYTES
+    assert reader_mod.FileReader._sink_cap_bytes(size - 1) is None
+
+    big = 8 * 1024 ** 3
+    cap = reader_mod.FileReader._sink_cap_bytes(big)
+    assert cap == int(big * reader_mod._SINK_CHILD_CAP_RATIO)
+    # The floor keeps a merely-large file from being capped below the ~1 GB a
+    # staging job needs before it can produce anything.
+    assert reader_mod.FileReader._sink_cap_bytes(
+        reader_mod._SINK_CHILD_MIN_BYTES
+    ) == reader_mod._SINK_CHILD_CAP_MIN
+
+    os.environ[reader_mod._SINK_CHILD_DISABLE_ENV] = "1"
+    try:
+        assert reader_mod.FileReader._sink_cap_bytes(big) is None
+    finally:
+        os.environ.pop(reader_mod._SINK_CHILD_DISABLE_ENV, None)
+
+
+
+# ---------------------------------------------------------------------------
+# Concurrency plan: big inputs get fewer workers, small ones keep the setting
+# ---------------------------------------------------------------------------
+
+
+def _patch_reader_thresholds(**overrides):
+    """Temporarily replace the staging thresholds; returns a restore callable."""
+    import core.reader as reader_mod
+
+    saved = {
+        name: getattr(reader_mod, name)
+        for name in (
+            "_STAGE_THRESHOLD_BYTES",
+            "_POLARS_STAGE_LIMIT",
+            "_XML_STAGE_THRESHOLD_BYTES",
+        )
+    }
+    for name, value in overrides.items():
+        setattr(reader_mod, name, value)
+
+    def restore():
+        for name, value in saved.items():
+            setattr(reader_mod, name, value)
+
+    return restore
+
+
+def test_read_tier_classifies_inputs_by_read_cost():
+    """One definition of "large" drives both the read path and the pool size."""
+    import core.reader as reader_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        csv_path = root / "feed.csv"
+        csv_path.write_bytes(b"x" * 10)
+        xml_path = root / "feed.xml"
+        xml_path.write_bytes(b"x" * 10)
+        # A workbook is always parsed whole: staging it would add a copy.
+        book = root / "book.xlsx"
+        book.write_bytes(b"x" * 10)
+
+        # Nothing is staged at the real thresholds.
+        assert reader_mod.read_tier(csv_path) == reader_mod.TIER_IN_MEMORY
+        assert reader_mod.read_tier(xml_path) == reader_mod.TIER_IN_MEMORY
+        assert reader_mod.read_tier(book) == reader_mod.TIER_IN_MEMORY
+
+        restore = _patch_reader_thresholds(
+            _STAGE_THRESHOLD_BYTES=5,
+            _POLARS_STAGE_LIMIT=5,
+            _XML_STAGE_THRESHOLD_BYTES=5,
+        )
+        try:
+            # 10 bytes: over the staging line and over the streaming line.
+            assert reader_mod.read_tier(csv_path) == reader_mod.TIER_STREAMED
+            # XML stages through iterparse, which is not the slow path.
+            assert reader_mod.read_tier(xml_path) == reader_mod.TIER_STAGED
+            assert reader_mod.read_tier(book) == reader_mod.TIER_IN_MEMORY
+
+            reader_mod._STAGE_THRESHOLD_BYTES = 20
+            reader_mod._POLARS_STAGE_LIMIT = 1 << 30
+            reader_mod._XML_STAGE_THRESHOLD_BYTES = 20
+            assert reader_mod.read_tier(csv_path) == reader_mod.TIER_IN_MEMORY
+        finally:
+            restore()
+
+    # A missing file must not decide anything.
+    assert reader_mod.read_tier(Path(tempfile.gettempdir()) / "nope.csv") == (
+        reader_mod.TIER_IN_MEMORY
+    )
+
+
+def test_worker_plan_caps_concurrency_for_large_inputs():
+    """Staging four big pairs at once multiplies the peak, not the progress."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for side in ("a", "b"):
+            (root / side).mkdir()
+            for name in ("one.csv", "two.csv"):
+                (root / side / name).write_text(
+                    "sku,title\n1,x\n", encoding="utf-8"
+                )
+
+        def plan(max_workers):
+            validator = FastBatchValidator(
+                str(root / "a"),
+                str(root / "b"),
+                "sku",
+                [],
+                max_workers=max_workers,
+                debug=False,
+            )
+            try:
+                return validator._plan_workers()
+            finally:
+                validator.cleanup()
+
+        # Staging tier: two pairs at a time, whatever was configured.
+        restore = _patch_reader_thresholds(
+            _STAGE_THRESHOLD_BYTES=0, _POLARS_STAGE_LIMIT=1 << 30
+        )
+        try:
+            assert plan(8)[0] == 2
+        finally:
+            restore()
+
+        # Streaming tier: one at a time -- the parse is Python-bound.
+        restore = _patch_reader_thresholds(
+            _STAGE_THRESHOLD_BYTES=0, _POLARS_STAGE_LIMIT=0
+        )
+        try:
+            workers, reason = plan(8)
+            assert workers == 1
+            assert "streaming" in reason
+            # The cap only ever lowers: a single worker stays a single worker.
+            assert plan(1)[0] == 1
+        finally:
+            restore()
+
+
+def test_worker_plan_keeps_the_setting_for_small_feeds():
+    """Ordinary feeds keep the configured count -- that path is unchanged."""
+    _ensure_data()
+    validator = FastBatchValidator(
+        str(SITE_A), str(SITE_B), None, [], max_workers=4, debug=False
+    )
+    try:
+        assert validator._plan_workers() == (4, None)
+    finally:
+        validator.cleanup()
+
+
+def test_capped_pool_processes_every_pair_identically():
+    """The cap changes how many pairs run at once, not what they report."""
+    import core.validator as validator_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for side, bump in (("a", 0), ("b", 1)):
+            (root / side).mkdir()
+            for i in range(3):
+                rows = ["sku,title,price"]
+                for sku in range(1, 50):
+                    price = 10 + sku % 7 + (bump if sku % 5 == 0 else 0)
+                    rows.append(f"{sku},Product {sku},{price}")
+                (root / side / f"pair{i}.csv").write_text(
+                    "\n".join(rows) + "\n", encoding="utf-8"
+                )
+
+        def run(use_cap):
+            saved_cap = dict(validator_mod._TIER_WORKER_CAP)
+            restore = _patch_reader_thresholds(_STAGE_THRESHOLD_BYTES=0)
+            if not use_cap:
+                validator_mod._TIER_WORKER_CAP.clear()
+            try:
+                validator = FastBatchValidator(
+                    str(root / "a"),
+                    str(root / "b"),
+                    "sku",
+                    [],
+                    max_workers=8,
+                    debug=False,
+                )
+                try:
+                    plan = validator._plan_workers()[0]
+                    results = validator.validate_all_parallel()
+                    return plan, {
+                        name: res["summary"]
+                        for name, res in results["files"].items()
+                    }
+                finally:
+                    validator.cleanup()
+            finally:
+                restore()
+                validator_mod._TIER_WORKER_CAP.clear()
+                validator_mod._TIER_WORKER_CAP.update(saved_cap)
+
+        capped_plan, capped = run(use_cap=True)
+        full_plan, full = run(use_cap=False)
+
+    assert (capped_plan, full_plan) == (2, 8)  # the cap is what differs
+    assert len(capped) == 3  # no pair is dropped when the pool shrinks
+    assert capped == full
+
+
+# ---------------------------------------------------------------------------
+# Temp-directory lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_discard_removes_everything_it_is_given():
+    """Files, directories, nested trees — and it says so."""
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "tree"
+        (root / "nested").mkdir(parents=True)
+        (root / "part_00000.parquet").write_bytes(b"x" * 1024)
+        (root / "nested" / "diff.csv").write_text("a,b", encoding="utf-8")
+
+        assert tempdirs.discard(root) is True
+        assert not root.exists()
+
+        # A second call is a no-op, not an error: the GUI's cleanup closure is
+        # invoked from more than one path and must stay idempotent.
+        assert tempdirs.discard(root) is True
+
+
+def test_discard_removes_a_read_only_file():
+    """rmtree refuses a read-only file on Windows; the hook clears the flag."""
+    import os
+
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "ro"
+        root.mkdir()
+        locked = root / "part_00000.parquet"
+        locked.write_bytes(b"x" * 16)
+        os.chmod(locked, 0o444)
+
+        assert tempdirs.discard(root) is True
+        assert not root.exists()
+
+
+def test_discard_waits_for_a_handle_to_close():
+    """The leak this module exists for: removal must survive a busy file.
+
+    A Python file object on Windows does not grant delete sharing, so the
+    first attempt fails exactly like a Parquet part whose mapping outlives the
+    reader. The retry loop is what turns that into a deletion.
+    """
+    import threading
+
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "busy"
+        root.mkdir()
+        busy = root / "diff.csv"
+        busy.write_text("sku,column\n1,2\n", encoding="utf-8")
+
+        handle = open(busy, "r", encoding="utf-8")
+        released = threading.Event()
+
+        def release():
+            released.wait(0.08)
+            handle.close()
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        # First attempt happens immediately and fails; a later one succeeds.
+        removed = tempdirs.discard(root)
+        released.set()
+        thread.join()
+
+        assert removed is True, "discard gave up while the handle was still open"
+        assert not root.exists()
+
+
+def test_sweep_removes_only_stale_own_entries():
+    """Fresh directories and other tools' directories are never touched."""
+    import os
+    import time
+
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stale = root / "feed_stage_stale"
+        fresh = root / "feed_validator_diffs_fresh"
+        foreign = root / "some_other_tool"
+        for path in (stale, fresh, foreign):
+            path.mkdir()
+            (path / "keep.bin").write_bytes(b"x" * 100)
+
+        # Backdate the stale one two hours; the sweep threshold here is one.
+        old = time.time() - 7200
+        os.utime(stale, (old, old))
+
+        removed, freed = tempdirs.sweep(min_age_seconds=3600, root=root)
+
+        assert removed == 1, (removed, freed)
+        assert freed == 100, freed
+        assert not stale.exists()
+        assert fresh.exists()  # ours, but in use right now
+        assert foreign.exists()  # not ours
+
+
+def test_created_dirs_are_registered_for_exit_cleanup():
+    """Whatever ``make_dir``/``make_file`` creates is tracked until removed."""
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        before = set(tempdirs._live)
+        workdir = tempdirs.make_dir("feed_stage_")
+        fd, tmp_file = tempdirs.make_file("feed_transcoded_", ".csv")
+        try:
+            assert workdir.parent == Path(tempfile.gettempdir())
+            assert {workdir, tmp_file} <= set(tempdirs._live)
+            assert set(tempdirs._live) - before == {workdir, tmp_file}
+        finally:
+            import os
+
+            os.close(fd)
+            tempdirs.discard(workdir)
+            tempdirs.discard(tmp_file)
+        assert not (set(tempdirs._live) & {workdir, tmp_file})
+
+
+def test_sweep_removes_abandoned_download_sessions_only():
+    """A dead session tree goes; a live one and a brand-new one stay.
+
+    The download root is swept by a different rule than the staged dirs: it
+    cannot use age alone, because a multi-hour download leaves its directory
+    mtime behind, so the test is "no files at all, and old".
+    """
+    import os
+    import time
+
+    from core import tempdirs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sessions = root / "feed_validator"
+        dead = sessions / "run_dead"
+        live = sessions / "run_live"
+        young = sessions / "run_young"
+        for path in (dead, live, young):
+            (path / "left").mkdir(parents=True)
+            (path / "right").mkdir()
+            (path / "left" / "_cache").mkdir()
+        (live / "left" / "feed.csv").write_bytes(b"sku|price\n1|2\n")
+
+        old = time.time() - 7200
+        os.utime(dead, (old, old))
+
+        removed, _freed = tempdirs.sweep(min_age_seconds=3600, root=root)
+
+        assert removed == 1, removed
+        assert not dead.exists()
+        assert live.exists()  # has files: a run in progress looks like this
+        assert young.exists()  # empty, but only just created

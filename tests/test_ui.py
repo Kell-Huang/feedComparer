@@ -232,6 +232,29 @@ def test_export_writes_expected_archive_members():
                 assert base_body[0] == "SKU", base_body[0]
                 assert len(base_body) > 1, "single-sided SKU list must not be empty"
 
+                # ...and each file carries the right side. The validator names
+                # its sets by where a SKU is *missing*, so the baseline list
+                # comes from ``missing_in_file2``; reading those keys by
+                # intuition silently swaps the two files.
+                from ui.main_window import _safe_filename
+
+                checked = 0
+                for display_name, pair in results["files"].items():
+                    if pair.get("status") != "success":
+                        continue
+                    safe = _safe_filename(display_name)
+                    for member, key in (
+                        (f"Only_Baseline_SKUs_{safe}.csv", "missing_in_file2"),
+                        (f"Only_Comparison_SKUs_{safe}.csv", "missing_in_file1"),
+                    ):
+                        if member not in names:
+                            continue
+                        got = zf.read(member).decode("utf-8-sig").splitlines()[1:]
+                        want = [str(s) for s in (pair.get(key) or [])]
+                        assert got == want, (member, got[:3], want[:3])
+                        checked += 1
+                assert checked >= 2, (checked, names)
+
                 diff_name = next(n for n in names if n.startswith("Differences_"))
                 header = zf.read(diff_name).decode("utf-8-sig").splitlines()[0]
                 assert header == "sku,column,Baseline,Comparison", header

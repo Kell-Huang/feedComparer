@@ -5,12 +5,35 @@ Responsibilities:
   - Load the stylesheet from ``styles/main.qss`` (with a safe fallback).
   - Install an excepthook so uncaught exceptions surface on stderr instead
     of silently aborting the Qt event loop.
+  - Tune mimalloc (via Polars) to purge on free, before Polars is imported.
+  - Sweep temporary directories a previous run could not remove.
   - Show MainWindow.
 """
 
+import os
 import sys
 import traceback
 from pathlib import Path
+
+# Stdlib-only, so importing it here cannot pull Polars in ahead of the
+# mimalloc setting above.
+from core.tempdirs import sweep
+
+# Polars ships with mimalloc, which keeps freed pages in its arena and hands
+# them back to the OS on a timer: 10 s by default. That window is exactly the
+# one that hurts here, because a rejected CSV sink attempt is followed at once
+# by the slow fallback parse -- so the whole failed-parse buffer (~2 GB on a
+# 4.3 GB feed) stays resident for the first 10 s of a 60 s job. Purging on
+# every free returns it immediately:
+#
+#   two-feed 8.9 GB run    peak           after error
+#   default                4.58-4.95 GB   2.0 GB for ~10 s, then 350 MB
+#   PURGE_DELAY=0          3.19 GB        250 MB within 50 ms   (+4% elapsed)
+#
+# This has to be set before the first ``import polars``: mimalloc reads it once
+# when the extension loads, and Polars is pulled in below through
+# ``ui.main_window``. ``setdefault`` keeps an externally chosen value.
+os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
 
 APP_ROOT = Path(__file__).resolve().parent
 STYLE_PATH = APP_ROOT / "styles" / "main.qss"
@@ -88,8 +111,30 @@ def _load_stylesheet() -> str:
         return ""
 
 
+def _sweep_temp_dirs() -> None:
+    """Clear staged/diff directories a previous run could not remove.
+
+    A run that ends normally removes its own directories, but one that was
+    killed -- an abort inside a native library, a forced close, a debugger
+    stop -- leaves them behind, and stale Parquet copies of multi-GB feeds are
+    worth reclaiming. The sweep only touches entries this application created
+    and only once they are hours old, so it can never disturb a run that is
+    still in progress.
+    """
+    try:
+        removed, freed = sweep()
+    except Exception as e:  # never let housekeeping block start-up
+        sys.stderr.write(f"Warning: temp sweep failed: {e}\n")
+        return
+    if removed:
+        sys.stderr.write(
+            f"Swept {removed} stale temp dir(s), {freed / 1048576:.1f} MB freed\n"
+        )
+
+
 def main() -> int:
     _install_excepthook()
+    _sweep_temp_dirs()
 
     app = QApplication(sys.argv)
     app.setApplicationName("Feed Validator")

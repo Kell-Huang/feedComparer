@@ -48,6 +48,18 @@ _DECIMAL_ZERO_PATTERN = r"^(?<sign>-?)(?<num>[0-9]+)\.(?<zeros>0*)$"
 _INTEGER_PATTERN = r"^(?<sign>-?)(?<num>[0-9]+)$"
 _LEADING_ZEROS_PATTERN = r"^0+"
 
+# Superset of every value the numeric rules can change: a leading zero (with
+# or without a sign) or a decimal tail made only of zeros. Both rules only ever
+# strip a leading ``0`` run or an all-zero fractional part, so a value outside
+# this shape is returned untouched by ``_canonicalize_ascii_numbers``.
+#
+# Gating on it matters: proving "nothing to do" used to cost two named-group
+# regexes over every row, which measured 88% of the whole normalization step
+# and roughly half of the total comparison time on a 200k-row feed. A real
+# feed's SKUs are overwhelmingly already canonical, so the gate usually
+# reports zero candidates and the expensive expressions never run.
+_NUMERIC_CANDIDATE_PATTERN = r"^-?0|\.0*$"
+
 
 class SKUNormalizer:
     # ------------------------------------------------------------------
@@ -104,10 +116,19 @@ class SKUNormalizer:
 
         # The numeric rules are Expr-based, so evaluate them and materialize
         # back to a Series before the non-ASCII check below (an Expr has no
-        # truth value).
-        out = pl.select(
-            self._canonicalize_ascii_numbers(pl.lit(out, dtype=pl.String))
-        ).to_series()
+        # truth value). They are applied to the rows the rules can actually
+        # change, not to the whole column: see
+        # ``_NUMERIC_CANDIDATE_PATTERN``. Gathering and scattering the few
+        # candidates is cheaper than evaluating four regexes per row, and the
+        # result is identical because non-candidates are provably untouched.
+        candidates = out.str.contains(_NUMERIC_CANDIDATE_PATTERN)
+        if bool(candidates.any()):
+            idx = candidates.arg_true()
+            sub = out.gather(idx)
+            fixed = pl.select(
+                self._canonicalize_ascii_numbers(pl.lit(sub, dtype=pl.String))
+            ).to_series()
+            out = out.scatter(idx, fixed)
 
         # NFKC and exotic dashes cannot be expressed as Polars expressions.
         # Restrict the Python fallback to the rows that actually need it.
@@ -157,14 +178,22 @@ class SKUNormalizer:
         integer_applies = integer_applies.fill_null(False)
         applied = decimal_applies | integer_applies
 
-        result = (
-            pl.when(decimal_applies)
+        # A value made only of zeros collapses to an empty string once the
+        # leading-zero run is stripped, and the reference implementation turns
+        # that into "0" -- for the signed forms too (``-000`` normalizes to
+        # "0", not "-"). Testing the stripped part rather than the whole
+        # result is what catches the sign: concatenating "-" with an empty
+        # number yields "-", which is neither empty nor a number.
+        is_zero = (
+            decimal_applies & (dec_num.str.replace(_LEADING_ZEROS_PATTERN, "") == "")
+        ) | (integer_applies & (int_num.str.replace(_LEADING_ZEROS_PATTERN, "") == ""))
+
+        return (
+            pl.when(is_zero)
+            .then(pl.lit("0"))
+            .when(decimal_applies)
             .then(decimal_result)
             .when(integer_applies)
             .then(integer_result)
             .otherwise(col)
         )
-        # All-zero inputs strip down to an empty string; the reference
-        # implementation yields "0" for those. Guard on ``applied`` so a
-        # genuinely empty SKU stays empty instead of becoming "0".
-        return pl.when(applied & (result == "")).then(pl.lit("0")).otherwise(result)

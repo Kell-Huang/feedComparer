@@ -885,15 +885,21 @@ class MainWindow(QMainWindow):
                     # file per side) for anyone who needs to reconcile them.
                     if r.get("status") == "success":
                         safe = _safe_filename(display_name)
-                        only_1 = r.get("missing_in_file1") or []
-                        only_2 = r.get("missing_in_file2") or []
-                        if only_1:
+                        # The keys name where a SKU is *absent*, not where it
+                        # is: ``missing_in_file2`` is the set that appears in
+                        # the baseline only. Reading them by intuition swaps
+                        # the two exported files, which is what this code did.
+                        only_baseline = r.get("missing_in_file2") or []
+                        only_comparison = r.get("missing_in_file1") or []
+                        if only_baseline:
                             self._write_sku_list(
-                                tmp / f"Only_Baseline_SKUs_{safe}.csv", only_1
+                                tmp / f"Only_Baseline_SKUs_{safe}.csv",
+                                only_baseline,
                             )
-                        if only_2:
+                        if only_comparison:
                             self._write_sku_list(
-                                tmp / f"Only_Comparison_SKUs_{safe}.csv", only_2
+                                tmp / f"Only_Comparison_SKUs_{safe}.csv",
+                                only_comparison,
                             )
 
                 self._write_csv(

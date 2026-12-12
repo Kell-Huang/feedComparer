@@ -11,21 +11,26 @@ for consistency, but no new pairs are started.
 
 Memory: a pair is never compared as two whole frames. The files are opened as
 column sources (``core.columns``), the key column alone drives alignment, and
-columns are compared in groups sized to a byte budget, so the working set is
-one group rather than a feed. Large CSV and XML inputs are staged to Parquet
-first (see ``FileReader.open_source``), which is what keeps the peak of a
-multi-GiB pair from scaling with its size. ``low_memory=None`` picks the path
-from the file size; ``True``/``False`` force it.
+each column is compared on 8 bytes per row -- a hash of its text, not the text
+-- so the working set is one column's digest rather than a feed. Values are
+read back only for cells whose digests differ. Large CSV and XML inputs are
+staged to Parquet first (see ``FileReader.open_source``), which is what keeps
+the peak of a multi-GiB pair from scaling with its size. ``low_memory=None``
+picks the path from the file size; ``True``/``False`` force it.
+
+Concurrency follows the same budget: the pool size is capped by the read cost
+class of the most expensive file in the batch (``_plan_workers``), because
+running four staged pairs at once multiplies the peak by four while the work
+itself is CPU- and disk-bound. Small feeds keep the configured count.
 
 There is no explicit ``gc.collect()`` in the hot loop — reference counting
-already frees each group, and forcing a full generational collection per file
-serialises the worker pool and dominated runtime on large batches.
+already frees each column's digest and each value chunk, and forcing a full
+generational collection per file serialises the worker pool and dominated
+runtime on large batches.
 """
 
 import hashlib
 import re
-import shutil
-import tempfile
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,17 +42,19 @@ import polars as pl
 from .logger import DebugLogger
 from .normalizer import SKUNormalizer
 from .progress import PHASE_VALIDATE, ProgressUpdate
-from .reader import SUPPORTED_EXTENSIONS, FileReader
+from .reader import (
+    SUPPORTED_EXTENSIONS,
+    TIER_IN_MEMORY,
+    TIER_STAGED,
+    TIER_STREAMED,
+    FileReader,
+    read_tier,
+)
 from .sku_detector import SKUColumnDetector
 from .stats import ColumnMatchStats, truncate2
+from .tempdirs import discard, make_dir
 
-# Column groups are sized from a byte budget rather than a column count: the
-# same 16 columns are nothing on a 10k-row feed and half a gigabyte on a
-# 10M-row one. 24 bytes per cell approximates a Polars string view plus the
-# average short feed value. There is no upper column cap on purpose — a feed
-# that fits the budget stays a single group, which is exactly the old shape.
-_GROUP_TARGET_BYTES = 96 * 1024 * 1024
-_BYTES_PER_CELL = 24
+_TIER_WORKER_CAP = {TIER_STAGED: 2, TIER_STREAMED: 1}
 
 
 class FastBatchValidator:
@@ -134,11 +141,18 @@ class FastBatchValidator:
         if not self.folder2.exists():
             raise FileNotFoundError(f"Folder not found: {self.folder2}")
         if self.temp_diff_dir is None:
-            self.temp_diff_dir = Path(tempfile.mkdtemp(prefix="feed_validator_diffs_"))
+            self.temp_diff_dir = make_dir("feed_validator_diffs_")
         else:
             self.temp_diff_dir = Path(self.temp_diff_dir)
             self.temp_diff_dir.mkdir(parents=True, exist_ok=True)
-        self.matching_files = self._find_files()
+        try:
+            self.matching_files = self._find_files()
+        except Exception:
+            # The directory was created above, so a constructor that fails
+            # after this point would leave it behind with nobody to remove it:
+            # the caller never gets an object to call ``cleanup()`` on.
+            discard(self.temp_diff_dir)
+            raise
         self.logger.info(
             f"Matching file pairs: {len(self.matching_files)}", filename="SYSTEM"
         )
@@ -199,98 +213,87 @@ class FastBatchValidator:
         return series
 
     @staticmethod
-    def _norm_set(df: pl.DataFrame) -> set:
-        """The distinct normalized SKUs, blanks excluded.
+    def _positions(key: pl.DataFrame) -> pl.DataFrame:
+        """``[_sku_norm, __row]``: first occurrence of every non-blank SKU.
 
-        This used to build a normalized -> raw dict for every row just to take
-        its keys; on a 150k-row feed that dict held two strings per SKU. Only
-        the set is needed here, and the raw names are looked up later for the
-        handful of SKUs that are actually missing.
+        This is the one table the whole alignment stage is derived from. An
+        inner join of the two tables counts the shared SKUs, an anti join
+        finds the single-sided ones, and the row index gathers both the
+        compared data and the raw spelling of a missing SKU.
+
+        It replaces two Python sets (one per side) plus their intersection
+        and two differences. On a five-million-row feed each of those sets
+        held a Python string object per SKU -- several hundred megabytes --
+        to answer four integers and a list of names that a join answers
+        without leaving Polars.
         """
-        return set(df["_sku_norm"].filter(df["_sku_norm"] != "").unique().to_list())
-
-    @staticmethod
-    def _raw_names(df: pl.DataFrame, raw_col: str, keys) -> list:
-        """Original SKU spellings for ``keys``, sorted, with a fallback."""
-        if not keys:
-            return []
-        wanted = list(keys)
-        pairs = (
-            df.select([raw_col, "_sku_norm"])
-            .filter(pl.col("_sku_norm").is_in(wanted))
+        return (
+            key.select("_sku_norm")
+            .with_row_index("__row")
+            .filter(pl.col("_sku_norm") != "")
             .unique(subset=["_sku_norm"], keep="first")
         )
-        mapping = dict(zip(pairs["_sku_norm"].to_list(), pairs[raw_col].to_list()))
-        return sorted(mapping.get(key, key) for key in wanted)
 
-    def _shared_rows(self, df1, df2, filename):
-        """Row positions that align two frames on the shared normalized SKU set.
+    def _align(self, key1, key2, sku_col1, sku_col2, filename):
+        """Everything one pair needs from its two key columns, in one pass.
 
-        Returns ``(rows1, rows2)``: for every common SKU, in sorted key order,
-        the position of its first occurrence in each frame. Gathering those
-        positions produces the row-aligned pair the diff engine reads, so both
-        sides are ordered by the *same* key frame and positional alignment is
-        guaranteed by construction rather than by two independent sorts
-        agreeing.
+        Returns a dict with the aligned row positions (``rows1`` / ``rows2``),
+        the five summary counts, and the raw spellings of the single-sided
+        SKUs. Positions rather than gathered frames: the diff engine gathers
+        one column at a time straight from the source, so no aligned copy of
+        the feed is ever built.
 
-        Positions are returned rather than gathered frames: the diff engine
-        gathers one column at a time straight from the source, so no aligned
-        copy of the feed is ever built. Returning the frames would put a second
-        full copy of the data in memory for the whole comparison.
-
-        Blank SKUs are excluded from the key frame. They would otherwise
-        inner-join to each other and be compared as if they were one shared
+        Both sides are gathered by the *same* sorted key frame, so positional
+        alignment is guaranteed by construction rather than by two independent
+        sorts happening to agree. Blank SKUs are excluded: they would
+        otherwise inner-join to each other and be compared as one shared
         product row.
-
-        The inputs are the two key frames from ``_sku_frame``: ``_sku_norm``
-        plus the raw SKU column, nothing else. Every compared column stays out
-        of this step, so alignment costs one column per side no matter how
-        wide the feed is.
         """
-        dup1 = df1.height - df1["_sku_norm"].n_unique()
-        dup2 = df2.height - df2["_sku_norm"].n_unique()
+        pos1 = self._positions(key1)
+        pos2 = self._positions(key2)
+
+        dup1 = key1.height - pos1.height
+        dup2 = key2.height - pos2.height
         if dup1 > 0 or dup2 > 0:
             self.logger.debug(
                 f"  Duplicate SKUs: F1={dup1}, F2={dup2}. Keeping first.",
                 filename=filename,
             )
 
-        # First occurrence of every SKU, kept as a row index rather than as a
-        # copy of the row. ``df.unique()`` on the whole frame materialised a
-        # deduplicated copy of every compared column on both sides -- data
-        # that was copied only to be discarded again once the join had picked
-        # the rows out. Building the position table from the key column alone
-        # keeps that intermediate to two columns instead of all of them.
-        pos1 = (
-            df1.select("_sku_norm")
-            .with_row_index("__row")
-            .unique(subset=["_sku_norm"], keep="first")
+        # One join, then one sort. Both sides' positions come out of it
+        # already lined up, so the two extra left joins that used to re-attach
+        # each side's row index are gone -- and so is the chance of the two
+        # joins disagreeing about order.
+        common = pos1.join(pos2, on="_sku_norm", how="inner", suffix="_2").sort(
+            "_sku_norm"
         )
-        pos2 = (
-            df2.select("_sku_norm")
-            .with_row_index("__row")
-            .unique(subset=["_sku_norm"], keep="first")
-        )
+        rows1 = common["__row"]
+        rows2 = common["__row_2"]
+        common = common.select("_sku_norm")
 
-        keys = (
-            pos1.select("_sku_norm")
-            .join(pos2.select("_sku_norm"), on="_sku_norm", how="inner")
-            .filter(pl.col("_sku_norm") != "")
-            .sort("_sku_norm")
-        )
-
-        rows1 = keys.join(pos1, on="_sku_norm", how="left", maintain_order="left")[
-            "__row"
-        ]
-        rows2 = keys.join(pos2, on="_sku_norm", how="left", maintain_order="left")[
-            "__row"
-        ]
+        # Anti joins answer "on one side only" directly; materialising the
+        # names here is also the last moment the key frames are guaranteed to
+        # be in first-occurrence order for the gather.
+        only1 = pos1.join(pos2.select("_sku_norm"), on="_sku_norm", how="anti")
+        only2 = pos2.join(pos1.select("_sku_norm"), on="_sku_norm", how="anti")
 
         self.logger.debug(
-            f"  Aligned: {keys.height} common rows",
+            f"  Aligned: {common.height} common rows",
             filename=filename,
         )
-        return rows1, rows2
+        return {
+            "rows1": rows1,
+            "rows2": rows2,
+            "unique1": pos1.height,
+            "unique2": pos2.height,
+            "common": common.height,
+            "only1": only1.height,
+            "only2": only2.height,
+            # A SKU present only in file 2 is "missing from file 1", listed
+            # with the spelling file 2 uses -- the one a user can search for.
+            "missing_in_file1": sorted(key2[sku_col2].gather(only2["__row"]).to_list()),
+            "missing_in_file2": sorted(key1[sku_col1].gather(only1["__row"]).to_list()),
+        }
 
     # ------------------------------------------------------------------
     # Per-pair validation
@@ -453,20 +456,6 @@ class FastBatchValidator:
             self._normalized_column(frame, column).alias("_sku_norm")
         )
 
-    @staticmethod
-    def _column_groups(columns, row_count: int):
-        """Split the compared columns into memory-bounded groups.
-
-        The budget is in bytes, not columns: the same 16 columns are nothing
-        on a 10k-row feed and half a gigabyte on a 10M-row one. A feed that
-        fits in one group still takes exactly the old single-pass path.
-        """
-        if not columns:
-            return []
-        per_column = max(row_count, 1) * _BYTES_PER_CELL
-        size = max(1, _GROUP_TARGET_BYTES // per_column)
-        return [columns[i : i + size] for i in range(0, len(columns), size)]
-
     def _validate_single_pair(self, filename):
         file1_path = self.folder1 / filename
         file2_path = self.folder2 / filename
@@ -512,19 +501,6 @@ class FastBatchValidator:
             key1 = self._sku_frame(source1, sku_col1)
             key2 = self._sku_frame(source2, sku_col2)
 
-            norm_set1 = self._norm_set(key1)
-            norm_set2 = self._norm_set(key2)
-
-            common_norm = norm_set1 & norm_set2
-            only_1 = norm_set1 - norm_set2
-            only_2 = norm_set2 - norm_set1
-
-            if not common_norm:
-                self.logger.warn(
-                    "No common SKUs between the two files",
-                    filename=filename,
-                )
-
             valid_cols = self._select_compare_columns(
                 source1.columns,
                 source2.columns,
@@ -542,17 +518,23 @@ class FastBatchValidator:
                 source1.columns, source2.columns, sku_col1, sku_col2
             )
 
-            # Look the raw spellings up while the key frames are still around,
-            # and only for the SKUs that are actually missing.
-            missing_in_file1 = self._raw_names(key2, sku_col2, only_2)
-            missing_in_file2 = self._raw_names(key1, sku_col1, only_1)
+            # Row positions, not gathered frames: the diff reads one column's
+            # digest at a time, so these indices plus a digest are the only
+            # copies of the compared data in flight. This one call also
+            # produces the SKU counts and the raw names of the single-sided
+            # SKUs, so the key frames are the only input alignment ever needs.
+            aligned = self._align(key1, key2, sku_col1, sku_col2, filename)
+            rows1, rows2 = aligned["rows1"], aligned["rows2"]
 
-            # Row positions, not gathered frames: the diff materialises one
-            # column at a time, so a group read plus these indices is the only
-            # copy of the compared data in flight.
-            rows1, rows2 = self._shared_rows(key1, key2, filename)
+            if not aligned["common"]:
+                self.logger.warn(
+                    "No common SKUs between the two files",
+                    filename=filename,
+                )
+
             # Gathered once for the whole pair: the export needs the SKU of
-            # every mismatching row, and that column does not change per group.
+            # every mismatching row, and that column does not change per
+            # column of data.
             sku_aligned = key1["_sku_norm"].gather(rows1)
             del key1, key2
 
@@ -560,23 +542,21 @@ class FastBatchValidator:
             writer = (
                 ColumnMatchStats.DiffWriter(diff_csv) if diff_csv else None
             )
-            column_stats = {}
             try:
-                for group in self._column_groups(valid_cols, rows1.len()):
-                    group1 = source1.read(group)
-                    group2 = source2.read(group)
-                    column_stats.update(
-                        ColumnMatchStats.calculate(
-                            group1,
-                            group2,
-                            group,
-                            writer=writer,
-                            rows1=rows1,
-                            rows2=rows2,
-                            sku=sku_aligned,
-                        )
-                    )
-                    del group1, group2
+                # One call, no column grouping: the engine digests a column at
+                # a time and reads values only for the rows that need them, so
+                # the in-flight set is bounded by a chunk rather than by a
+                # group -- and the group that used to hold a 840 MB Description
+                # column on both sides is gone.
+                column_stats = ColumnMatchStats.diff_sources(
+                    source1,
+                    source2,
+                    valid_cols,
+                    writer=writer,
+                    rows1=rows1,
+                    rows2=rows2,
+                    sku=sku_aligned,
+                )
             finally:
                 if writer is not None:
                     writer.close()
@@ -604,11 +584,11 @@ class FastBatchValidator:
                 "summary": {
                     "rows_file1": rows_file1,
                     "rows_file2": rows_file2,
-                    "unique_skus_file1": len(norm_set1),
-                    "unique_skus_file2": len(norm_set2),
-                    "common_skus": len(common_norm),
-                    "only_in_file1": len(only_1),
-                    "only_in_file2": len(only_2),
+                    "unique_skus_file1": aligned["unique1"],
+                    "unique_skus_file2": aligned["unique2"],
+                    "common_skus": aligned["common"],
+                    "only_in_file1": aligned["only1"],
+                    "only_in_file2": aligned["only2"],
                     "total_differences": total_diffs,
                     "avg_match_rate": truncate2(avg_match_rate),
                     "avg_valid_match_rate": (
@@ -620,8 +600,8 @@ class FastBatchValidator:
                 },
                 "column_stats": column_stats,
                 "diff_csv_path": str(diff_csv) if diff_csv else "",
-                "missing_in_file1": missing_in_file1,
-                "missing_in_file2": missing_in_file2,
+                "missing_in_file1": aligned["missing_in_file1"],
+                "missing_in_file2": aligned["missing_in_file2"],
                 "missing_columns": missing_columns,
             }
         except Exception as e:
@@ -641,6 +621,39 @@ class FastBatchValidator:
     # Orchestration
     # ------------------------------------------------------------------
 
+    def _plan_workers(self):
+        """Worker count for this batch, and the reason it was capped.
+
+        The configured count says how much I/O the machine can usefully
+        overlap; it is not a statement about how much memory one pair needs.
+        On a batch of large inputs memory is the binding constraint, so the
+        ceiling is taken from the read cost class of the most expensive file
+        in the batch (see ``core.reader.read_tier``). The plan never raises
+        the configured count -- only lowers it.
+
+        Returns ``(workers, None)`` when the setting stands, otherwise
+        ``(capped, explanation)`` for the log.
+        """
+        tier = TIER_IN_MEMORY
+        largest = 0
+        for name in self.matching_files:
+            for folder in (self.folder1, self.folder2):
+                path = folder / name
+                try:
+                    largest = max(largest, path.stat().st_size)
+                except OSError:
+                    continue
+                tier = max(tier, read_tier(path))
+
+        cap = _TIER_WORKER_CAP.get(tier)
+        if cap is None or cap >= self.max_workers:
+            return self.max_workers, None
+        shape = "streaming" if tier == TIER_STREAMED else "staging"
+        return cap, (
+            f"largest input is {largest / (1024 * 1024):.0f} MB, which takes "
+            f"the {shape} path"
+        )
+
     def validate_all_parallel(
         self,
         progress_callback=None,
@@ -649,6 +662,9 @@ class FastBatchValidator:
         progress_span: float = 1.0,
     ):
         """Run all matching pairs in a bounded thread pool.
+
+        The pool size is ``_plan_workers()``, not ``max_workers``: a batch
+        containing large inputs runs fewer pairs at a time than configured.
 
         If ``cancel_event`` is set while results are still streaming in, the
         coordinator stops submitting new pairs and returns what has been
@@ -665,10 +681,17 @@ class FastBatchValidator:
 
         total = len(self.matching_files)
         completed = 0
+        workers, cap_reason = self._plan_workers()
         self.logger.info(
-            f"STARTING VALIDATION: {total} files, {self.max_workers} workers",
+            f"STARTING VALIDATION: {total} files, {workers} workers",
             filename="SYSTEM",
         )
+        if cap_reason:
+            self.logger.info(
+                f"  Workers limited to {workers} (configured {self.max_workers}): "
+                f"{cap_reason}",
+                filename="SYSTEM",
+            )
         all_results = {
             "files": {},
             "errors": [],
@@ -690,7 +713,7 @@ class FastBatchValidator:
             "temp_diff_dir": str(self.temp_diff_dir),
         }
         all_column_stats = []
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
             future_to_file = {
                 executor.submit(self._validate_single_pair, f): f
                 for f in self.matching_files
@@ -768,6 +791,12 @@ class FastBatchValidator:
         return all_results
 
     def cleanup(self):
-        """Remove the temp diff directory. Safe to call multiple times."""
-        if self.temp_diff_dir and Path(self.temp_diff_dir).exists():
-            shutil.rmtree(self.temp_diff_dir, ignore_errors=True)
+        """Remove the temp diff directory. Safe to call multiple times.
+
+        ``discard`` rather than ``rmtree``: the diff CSVs are open on the
+        force-exit path (the worker is still writing one when the window
+        closes), and a plain removal there fails silently and leaves the
+        directory behind. See ``core.tempdirs``.
+        """
+        if self.temp_diff_dir:
+            discard(self.temp_diff_dir)

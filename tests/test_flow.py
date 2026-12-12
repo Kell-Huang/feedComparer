@@ -6,7 +6,6 @@ the run-state reset — the paths that unit tests on core cannot reach.
 """
 
 import os
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -15,6 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import make_test_data as gen
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
+
+from core.tempdirs import discard, make_dir
 
 DATA = Path(__file__).resolve().parent / "data"
 RUN_TIMEOUT_MS = 120_000
@@ -65,7 +66,9 @@ def test_file_mode_run_end_to_end():
 
     original_dialog = mw_mod.CompletionDialog
     original_dir = mw_mod.AUTO_EXPORT_DIR
-    report_dir = Path(tempfile.mkdtemp(prefix="feed_reports_"))
+    # Via the temp-dir registry, not mkdtemp: a failed assertion here would
+    # otherwise leave the exported archive in %TEMP% with nothing to remove it.
+    report_dir = make_dir("feed_reports_")
     mw_mod.CompletionDialog = _SilentDialog
     mw_mod.AUTO_EXPORT_DIR = report_dir
 
@@ -133,6 +136,7 @@ def test_file_mode_run_end_to_end():
         window.close()
         mw_mod.CompletionDialog = original_dialog
         mw_mod.AUTO_EXPORT_DIR = original_dir
+        discard(report_dir)
 
 
 def test_run_with_missing_folder_reports_error():

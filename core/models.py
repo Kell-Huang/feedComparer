@@ -1,10 +1,11 @@
 """Data models shared between core and UI layers."""
 
-import shutil
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
+
+from .tempdirs import discard
 
 
 class PairSource(Enum):
@@ -116,6 +117,22 @@ class DownloadSession:
                 )
 
     def cleanup(self):
-        """Remove the entire run directory tree. Safe to call multiple times."""
-        if self.base_dir and Path(self.base_dir).exists():
-            shutil.rmtree(self.base_dir, ignore_errors=True)
+        """Remove the entire run directory tree. Safe to call multiple times.
+
+        The tree holds downloaded feeds, so it is removed through
+        ``core.tempdirs.discard``: an HTTP session or a reader can still hold
+        one of those files when the user closes the window mid-download, and
+        a plain ``rmtree`` would then fail silently. The container directory
+        (``<temp>/feed_validator``) is removed too once it is empty, so a
+        finished session leaves nothing behind at all.
+        """
+        if not self.base_dir:
+            return
+        base = Path(self.base_dir)
+        discard(base)
+        parent = base.parent
+        if parent.name == "feed_validator" and not base.exists():
+            try:
+                parent.rmdir()  # only succeeds when no other run is present
+            except OSError:
+                pass

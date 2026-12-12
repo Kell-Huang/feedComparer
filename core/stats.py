@@ -33,16 +33,27 @@ as equal. Exclude such columns from comparison if this is undesired.
 
 Performance
 -----------
-Comparison runs in two tiers. Tier one is fully vectorized: empty detection
-and exact string equality are evaluated by Polars over the whole column. Only
-the cells that survive tier one (i.e. the ones that look different) are handed
-to the Python equivalence rules. On real feeds the vast majority of cells are
-identical, so this removes the per-cell interpreter overhead that previously
-dominated runtime.
+Comparison runs in three tiers, and the first two never see the text:
+
+  1. **Digest.** Each side's column is hashed (two independent 64-bit hashes
+     plus an emptiness flag) straight from its source -- a Parquet projection
+     scan, or the resident column. Textual equality of two cells is then one
+     equality test on 8-byte keys, done by Polars over the whole column. This
+     is what makes a 4.3 GB pair diffable without holding the text: the single
+     biggest column in the reference feed is ~840 MB per side, and the digest
+     of it is 3.3 MB.
+  2. **Candidate pass.** Cells that are non-empty on both sides and whose
+     digests differ are the only ones that can still be a match by the
+     equivalence rules (``"100"`` vs ``"100.0"``). Their *values* are fetched
+     -- only those rows, only for columns that have any -- and handed to the
+     Python rules in bounded chunks.
+  3. **Export.** Mismatching rows are written from the same chunk that was
+     already fetched, so a diff file costs no extra read.
+
+On real feeds the vast majority of cells are identical, so a column with no
+differences costs one digest per side and nothing else.
 """
 
-import csv
-import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -50,12 +61,9 @@ from datetime import date, datetime
 from functools import lru_cache
 from typing import Dict, List
 
-import numpy as np
 import polars as pl
 
-# A column with no differences must not allocate; every branch below can then
-# use ``.size`` without an is-None check.
-_EMPTY_INDEX = np.empty(0, dtype=np.uint32)
+from .columns import FrameSource
 
 
 def truncate2(value: float) -> float:
@@ -260,20 +268,6 @@ class ColumnMatchStats:
         return False
 
     # ------------------------------------------------------------------
-    # Vectorized helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _empty_mask(series: pl.Series) -> pl.Series:
-        """Boolean mask of values that count as empty."""
-        dtype = series.dtype
-        if dtype == pl.String:
-            return series.is_null() | (series == "")
-        if dtype.is_float():
-            return series.is_null() | series.is_nan()
-        return series.is_null()
-
-    # ------------------------------------------------------------------
     # Diff rows
     # ------------------------------------------------------------------
 
@@ -296,44 +290,42 @@ class ColumnMatchStats:
     @staticmethod
     def _diff_frame(
         sku: pl.Series,
-        s1: pl.Series,
-        s2: pl.Series,
+        v1: pl.Series,
+        v2: pl.Series,
         e1: pl.Series,
         e2: pl.Series,
         column: str,
-        chunk: List[int],
     ) -> pl.DataFrame:
-        """One chunk of diff rows, built with gathers so Polars does the rest.
+        """Diff rows for one chunk, built with Polars doing the rendering.
 
-        ``sku`` is the aligned key column, already in comparison order, so a
-        chunk needs no frame around it — only the rows being written.
-
-        The old loop ran ``str()`` three times per differing cell and handed
-        the result to the csv module; this builds the same four columns with
-        vectorised gathers and lets the Rust writer serialise them.
+        Every argument is already narrowed to the rows being written, so this
+        is a cast plus two conditional replacements -- no gathers, and no
+        ``str()`` per cell (the old loop called it three times per differing
+        cell and then handed the strings to the csv module).
         """
-        mask1 = e1.gather(chunk)
-        mask2 = e2.gather(chunk)
-        frame = pl.DataFrame(
-            {
-                "sku": sku.gather(chunk).cast(pl.String, strict=False).fill_null(""),
-                "value_file1": ColumnMatchStats._as_text(s1.gather(chunk)),
-                "value_file2": ColumnMatchStats._as_text(s2.gather(chunk)),
-            }
+        return (
+            pl.DataFrame(
+                {
+                    "sku": sku.cast(pl.String, strict=False).fill_null(""),
+                    "value_file1": ColumnMatchStats._as_text(v1),
+                    "value_file2": ColumnMatchStats._as_text(v2),
+                }
+            )
+            .with_columns(
+                [
+                    pl.when(e1 & ~e2)
+                    .then(pl.lit("EMPTY"))
+                    .otherwise(pl.col("value_file1"))
+                    .alias("value_file1"),
+                    pl.when(e2 & ~e1)
+                    .then(pl.lit("EMPTY"))
+                    .otherwise(pl.col("value_file2"))
+                    .alias("value_file2"),
+                    pl.lit(column, dtype=pl.String).alias("column"),
+                ]
+            )
+            .select(["sku", "column", "value_file1", "value_file2"])
         )
-        return frame.with_columns(
-            [
-                pl.when(mask1 & ~mask2)
-                .then(pl.lit("EMPTY"))
-                .otherwise(pl.col("value_file1"))
-                .alias("value_file1"),
-                pl.when(mask2 & ~mask1)
-                .then(pl.lit("EMPTY"))
-                .otherwise(pl.col("value_file2"))
-                .alias("value_file2"),
-                pl.lit(column, dtype=pl.String).alias("column"),
-            ]
-        ).select(["sku", "column", "value_file1", "value_file2"])
 
     # ------------------------------------------------------------------
     # Diff output
@@ -361,7 +353,6 @@ class ColumnMatchStats:
                 pl.Series([], dtype=pl.Boolean),
                 pl.Series([], dtype=pl.Boolean),
                 "",
-                [],
             ).write_csv(self._stream, include_header=True, include_bom=True)
 
         def append(self, frame: pl.DataFrame) -> None:
@@ -392,116 +383,151 @@ class ColumnMatchStats:
         rows2=None,
         sku=None,
     ) -> Dict:
-        """Compare columns and stream differences to ``writer``.
+        """Compare two frames. Adapter over :meth:`diff_sources`.
 
-        ``df1`` / ``df2`` hold the columns being compared — nothing else is
-        needed, which is what lets the caller hand over one column group at a
-        time instead of a whole feed. When ``rows1`` / ``rows2`` are given they
-        select, in the same order, the rows of each side that line up (see
-        ``FastBatchValidator._shared_rows``); when omitted the frames are
-        assumed to be aligned by position already.
-
-        ``sku`` is the aligned key column. The caller computes it once for the
-        whole pair; gathering it again per group would copy a string column per
-        group for no gain.
-
-        Positions are preferred over pre-gathered frames on purpose: gathering
-        both sides up front materialises two extra copies of the whole feed
-        and holds them for the entire diff, which is precisely what a
-        full-column comparison of a large pair cannot afford. Here only the
-        column being compared is ever materialised, so the in-flight set stays
-        at one column regardless of how many columns the feed has.
-
-        ``writer`` is a :class:`ColumnMatchStats.DiffWriter`. Pass ``None`` to
-        compute the numbers without writing the file — the detail export is
-        optional, and skipping it avoids a lot of I/O on a feed where most
-        cells differ.
+        Kept as the frame-shaped entry point for callers that already hold the
+        data (tests, and the in-memory read tier). The work is the same code
+        the staged path runs: a ``FrameSource`` computes digests over resident
+        columns and gathers values on demand, so there is one diff engine
+        rather than one per storage shape.
         """
+        if sku is None:
+            # One gather of the key column only: the export needs the SKU of
+            # every mismatching row, and that is a string column, not a frame.
+            sku = (
+                df1["_sku_norm"]
+                if rows1 is None
+                else df1["_sku_norm"].gather(rows1)
+            )
+        return ColumnMatchStats.diff_sources(
+            FrameSource(df1),
+            FrameSource(df2),
+            compare_cols,
+            writer=writer,
+            rows1=rows1,
+            rows2=rows2,
+            sku=sku,
+        )
+
+    @staticmethod
+    def diff_sources(
+        source1,
+        source2,
+        compare_cols,
+        writer=None,
+        rows1=None,
+        rows2=None,
+        sku=None,
+    ) -> Dict:
+        """Compare columns of two sources and stream differences to ``writer``.
+
+        ``rows1`` / ``rows2`` select, in the same order, the rows of each side
+        that line up (see ``FastBatchValidator._align``); when omitted the two
+        sources are assumed to be aligned by position already.
+
+        Per column the work is: digest both sides, gather the digests into
+        alignment, compare them with Polars, and only then fetch values for the
+        rows still undecided. A column with no differences therefore costs two
+        digest scans and nothing else -- no text is materialised for it and no
+        per-cell Python runs.
+
+        ``sku`` is the aligned key column, computed once for the whole pair.
+        ``writer`` is a :class:`ColumnMatchStats.DiffWriter`; pass ``None`` to
+        compute the numbers without writing the file.
+        """
+        if writer is not None and sku is None:
+            raise ValueError("sku is required when exporting diff rows")
+
         stats = {}
-        if rows1 is None:
-            row_count = df1.height
-            if sku is None:
-                sku = df1["_sku_norm"]
-        else:
-            row_count = rows1.len()
-            if sku is None:
-                # One gather of the key column only: the export needs the SKU
-                # of every mismatching row, and that is a string column, not a
-                # frame.
-                sku = df1["_sku_norm"].gather(rows1)
+        row_count = source1.height if rows1 is None else rows1.len()
         values_equal = ColumnMatchStats._values_equal
+        chunk_rows = ColumnMatchStats._WRITE_CHUNK_ROWS
 
         for col in compare_cols:
-            if col not in df1.columns or col not in df2.columns:
+            if col not in source1.columns or col not in source2.columns:
                 continue
 
-            s1 = df1[col] if rows1 is None else df1[col].gather(rows1)
-            s2 = df2[col] if rows2 is None else df2[col].gather(rows2)
-
-            e1 = ColumnMatchStats._empty_mask(s1)
-            e2 = ColumnMatchStats._empty_mask(s2)
+            h1a, h1b, e1 = source1.digest(col)
+            h2a, h2b, e2 = source2.digest(col)
+            if rows1 is not None:
+                h1a, h1b, e1 = h1a.gather(rows1), h1b.gather(rows1), e1.gather(rows1)
+            if rows2 is not None:
+                h2a, h2b, e2 = h2a.gather(rows2), h2b.gather(rows2), e2.gather(rows2)
 
             both_empty = e1 & e2
             only1 = e1 & ~e2
             only2 = ~e1 & e2
 
-            t1 = s1.cast(pl.String, strict=False).fill_null("")
-            t2 = s2.cast(pl.String, strict=False).fill_null("")
-
-            # Tier one: cells that are non-empty and textually identical
-            # are exact matches without any Python involvement.
-            same_text = t1 == t2
-            exact_fast = (~e1) & (~e2) & same_text
-            # Tier two candidates: non-empty on both sides, different text.
-            need_check = (~e1) & (~e2) & (~same_text)
+            # Tier one: non-empty on both sides and identical under both
+            # hashes. Two hashes, not one -- a collision here would silently
+            # drop a real difference, and 128 bits is not worth reasoning
+            # about (one 64-bit hash puts a birthday collision at ~5e-9 per
+            # column pair on a 430k-row feed; two put it at ~1e-28).
+            same = (h1a == h2a) & (h1b == h2b)
+            exact_fast = (~e1) & (~e2) & same
 
             both_nan = int(both_empty.sum())
             only1_count = int(only1.sum())
             only2_count = int(only2.sum())
 
-            # Row positions stay as numpy arrays: a column where most
-            # cells differ produced three Python lists of 150k ints here
-            # (need_idx, the failing set, the sorted union), which cost
-            # more than the data they described.
-            need_idx = need_check.arg_true().to_numpy()
-            failing = _EMPTY_INDEX
-            if need_idx.size:
-                sub1 = s1.gather(need_idx).to_list()
-                sub2 = s2.gather(need_idx).to_list()
-                equal = np.fromiter(
-                    (values_equal(a, b) for a, b in zip(sub1, sub2)),
-                    dtype=bool,
-                    count=need_idx.size,
+            # Everything that is neither "empty on both sides" nor an exact
+            # match needs the equivalence rules, and that is the only set whose
+            # values are ever read. On the reference pair this is 172k rows out
+            # of 46.8M cells, and 76 of 109 columns have none at all.
+            candidates = ~(both_empty | exact_fast)
+            cand = candidates.arg_true().to_numpy()
+
+            equivalent = 0
+            failing = 0
+            for start in range(0, cand.size, chunk_rows):
+                chunk = pl.Series(
+                    "__pos",
+                    cand[start : start + chunk_rows],
+                    dtype=pl.UInt32,
                 )
-                failing = need_idx[~equal]
+                p1 = chunk if rows1 is None else rows1.gather(chunk)
+                p2 = chunk if rows2 is None else rows2.gather(chunk)
+                v1 = source1.values(col, p1)
+                v2 = source2.values(col, p2)
+                gm1 = e1.gather(chunk)
+                gm2 = e2.gather(chunk)
+                m1 = gm1.to_list()
+                m2 = gm2.to_list()
 
-            # Tier-two rows that passed the equivalence rules are matches
-            # too. Omitting them made the counters fail to add up to
-            # total_compared (e.g. "11.00" vs "11" counted as neither).
-            equivalent = int(need_idx.size - failing.size)
-            exact_matches = both_nan + int(exact_fast.sum()) + equivalent
-            mismatches = only1_count + only2_count + int(failing.size)
-            total_compared = row_count
+                keep = []
+                for i, (a, b) in enumerate(zip(v1.to_list(), v2.to_list())):
+                    if m1[i] or m2[i]:
+                        # One-sided empty: already counted in only1 / only2.
+                        keep.append(True)
+                    elif values_equal(a, b):
+                        # Tier two: different text, same value ("100" vs
+                        # "100.0", "true" vs "TRUE", dates, thousands
+                        # separators). Counted as a match, not as a difference.
+                        equivalent += 1
+                        keep.append(False)
+                    else:
+                        failing += 1
+                        keep.append(True)
 
-            # Emit mismatch rows in DataFrame order for a stable diff file.
-            only1_idx = only1.arg_true().to_numpy()
-            only2_idx = only2.arg_true().to_numpy()
-            if writer is not None and (
-                only1_idx.size or only2_idx.size or failing.size
-            ):
-                # union1d sorts and de-duplicates, same as the old
-                # sorted(set(...)) but without the Python objects.
-                mismatch_idx = np.union1d(np.union1d(only1_idx, only2_idx), failing)
-                for start in range(
-                    0, mismatch_idx.size, ColumnMatchStats._WRITE_CHUNK_ROWS
-                ):
-                    chunk = mismatch_idx[
-                        start : start + ColumnMatchStats._WRITE_CHUNK_ROWS
-                    ].tolist()
-                    frame = ColumnMatchStats._diff_frame(
-                        sku, s1, s2, e1, e2, col, chunk
+                if writer is not None and any(keep):
+                    mask = pl.Series("__keep", keep, dtype=pl.Boolean)
+                    writer.append(
+                        ColumnMatchStats._diff_frame(
+                            sku.gather(chunk.filter(mask)),
+                            v1.filter(mask),
+                            v2.filter(mask),
+                            gm1.filter(mask),
+                            gm2.filter(mask),
+                            col,
+                        )
                     )
-                    writer.append(frame)
+
+            # Tier-two rows that passed the equivalence rules are matches too.
+            # Omitting them made the counters fail to add up to total_compared
+            # (e.g. "11.00" vs "11" counted as neither).
+            exact_matches = both_nan + int(exact_fast.sum()) + equivalent
+            mismatches = only1_count + only2_count + failing
+            total_compared = row_count
 
             match_rate = (
                 (exact_matches / total_compared * 100) if total_compared > 0 else 0

@@ -32,10 +32,10 @@ Reading a CSV with Polars costs about 3x the file size at peak: the reader
 holds the file and then builds the frame. That is fine for a normal feed and
 hopeless for a multi-GiB one. ``open_source`` therefore returns a
 *column source* rather than a frame, and files above a size threshold are
-staged to Parquet parts first — parsed once in bounded chunks, then read back
-one column group at a time. The thresholds and their trade-offs are documented
-next to ``_STAGE_THRESHOLD_BYTES``. Files below the threshold take exactly the
-old path, so a normal run is unaffected.
+staged to Parquet first — parsed once in a single streaming pass, then read
+back one column group at a time. The thresholds and their trade-offs are
+documented next to ``_STAGE_THRESHOLD_BYTES``. Files below the threshold take
+exactly the old path, so a normal run is unaffected.
 """
 
 import codecs
@@ -43,8 +43,8 @@ import csv
 import io
 import os
 import re
-import shutil
-import tempfile
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -53,6 +53,7 @@ import polars as pl
 
 from .columns import ColumnSource, FrameSource, ParquetSource
 from .logger import DebugLogger
+from .tempdirs import discard, make_dir, make_file
 
 SUPPORTED_EXTENSIONS = {".csv", ".xlsx", ".xls", ".xml", ".zip"}
 ARCHIVE_EXTENSIONS = {".csv", ".xlsx", ".xls", ".xml"}
@@ -93,8 +94,12 @@ _REPEATING_TAGS = ("item", "product", "offer", "record", "row", "entry")
 # Within the staged path there is a second split. The Polars reader is roughly
 # 30x faster than the stdlib one but needs the whole file in memory while it
 # parses (a 196 MB CSV peaks at 615 MB just to read), so it is used only up to
-# _POLARS_STAGE_LIMIT. Above that the stdlib reader streams, which keeps the
-# peak flat (~360 MB measured on both 196 MB and 385 MB inputs) at ~37s/GB.
+# _POLARS_STAGE_LIMIT. Above that the file is sunk to Parquet by the streaming
+# engine, which peaks between 0.6 and 1.5 GB from 317 MB to 2.7 GB of input,
+# or -- for feeds the strict reader cannot represent -- walked by the stdlib
+# reader, which keeps a flat peak (600 MB on a 4.3 GB feed with 64 MB chunks)
+# at a rate that tracks rows per GB rather than bytes: 37 s/GB on narrow
+# feeds, 13-15 s/GB on a 111-column catalogue feed.
 _STAGE_THRESHOLD_BYTES = 128 * 1024 * 1024
 _POLARS_STAGE_LIMIT = 256 * 1024 * 1024
 # XML amplifies far more than CSV during the in-memory parse (raw bytes ->
@@ -102,12 +107,72 @@ _POLARS_STAGE_LIMIT = 256 * 1024 * 1024
 # the point where staging pays off arrives much earlier.
 _XML_STAGE_THRESHOLD_BYTES = 32 * 1024 * 1024
 
-# Rows per staged part. Bounds the Python-side buffers during a streaming
-# parse; small enough that a multi-GiB feed never holds more than one chunk.
+# Read cost classes. A byte count says how big a file is; this says what
+# reading it costs, which is what the validator's concurrency plan needs:
+# a 200 MB CSV peaks near a gigabyte while it is staged, and running four of
+# those at once multiplies the footprint without multiplying the throughput.
+TIER_IN_MEMORY = 0  # whole file materialised (below thresholds, Excel, ZIP)
+TIER_STAGED = 1  # staged through a C-level parser; bounded by file size
+TIER_STREAMED = 2  # staged through the stdlib CSV loop; flat but Python-bound
+
+# Bounds on one staged part. The row cap alone is meaningless for a catalogue
+# feed whose rows carry multi-KB descriptions: 200k such rows is 2 GB of text,
+# and the frame built from them peaked at 9.4 GB on a real 4.3 GB Amazon feed
+# -- the whole pair, in memory at once, twice over. The byte budget is what
+# actually bounds a part; the row cap only stops a narrow feed from producing
+# millions of one-line parts.
 _STAGE_CHUNK_ROWS = 200_000
+_STAGE_CHUNK_BYTES = 64 * 1024 * 1024
+# Rows per row group in a staged Parquet part, for the same reason: it is the
+# writer's buffer size, and a row count is a poor proxy for bytes. 5k keeps a
+# 4.3 GB wide feed at 1.4 GB instead of 3.4 GB with no time cost.
+_STAGE_ROW_GROUP = 5_000
+# A rejected streaming attempt is expensive in proportion to the file (see
+# _stage_csv_sink), and its cost is not stable run to run -- the same 4.3 GB
+# input has measured 1.3 GB to 3.2 GB of working set. From this size on the
+# attempt therefore runs in a child process with a commit cap, so the worst
+# case is a number we choose rather than one we observe:
+#
+#   cap = max(1 GB, 0.45 x file size)
+#
+# On the 4.3 GB feeds behind that measurement: the clean one needs 1.4 GB and
+# still succeeds, the defective one is stopped at 2.0 GB instead of reaching
+# 5.1 GB of commit, and the fallback parser still runs at 600 MB. The child
+# costs one interpreter start (~0.7 s) on inputs this large. Below the
+# threshold the attempt stays inline: at that size the damage is bounded by the
+# file anyway, and the spawn would be a measurable share of the work.
+_SINK_CHILD_MIN_BYTES = 512 * 1024 * 1024
+_SINK_CHILD_CAP_RATIO = 0.45
+_SINK_CHILD_CAP_MIN = 1024 * 1024 * 1024
+# Escape hatch: set this to keep the attempt in-process (the pre-cap behaviour).
+_SINK_CHILD_DISABLE_ENV = "FEED_NO_SINK_CHILD"
+_SINK_CHILD_EXIT_NO_CAP = 4
+_SINK_CHILD_SCRIPT = Path(__file__).with_name("_sink_attempt.py")
 _XML_STAGE_CHUNK_ROWS = 50_000
 # Cleared rows per container before ElementTree drops the processed siblings.
 _XML_CLEAR_EVERY = 2_000
+
+
+def read_tier(file_path) -> int:
+    """Cost class of reading ``file_path`` -- see the ``TIER_*`` constants.
+
+    Only CSV and XML have a staged path. Excel and ZIP are always parsed
+    whole by their libraries, so their tier is the in-memory one no matter
+    how large they are -- staging them would add a copy, not remove one.
+    """
+    path = Path(file_path)
+    suffix = path.suffix.lower()
+    if suffix not in {".csv", ".xml"}:
+        return TIER_IN_MEMORY
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return TIER_IN_MEMORY
+    if suffix == ".csv":
+        if size > _POLARS_STAGE_LIMIT:
+            return TIER_STREAMED
+        return TIER_STAGED if size > _STAGE_THRESHOLD_BYTES else TIER_IN_MEMORY
+    return TIER_STAGED if size > _XML_STAGE_THRESHOLD_BYTES else TIER_IN_MEMORY
 
 
 class _XmlFallback(Exception):
@@ -162,24 +227,36 @@ def _dedupe_headers(names: list) -> list:
 _CSV_CHUNK_ROWS = 200_000
 
 
-def _parse_rows_in_chunks(reader, header: list, chunk_rows: int = _CSV_CHUNK_ROWS):
+def _parse_rows_in_chunks(
+    reader, header: list, chunk_rows: int = _CSV_CHUNK_ROWS, chunk_bytes: int = 0
+):
     """Yield DataFrames built from ``reader`` in bounded-size chunks.
 
     ``csv.reader`` already resolves quote-aware records (including embedded
     newlines), so here we only need to buffer a bounded number of *parsed rows*
     before handing them to Polars and releasing the Python objects. Each chunk
     is padded/truncated to the header width first.
+
+    A chunk ends at whichever of ``chunk_rows`` or ``chunk_bytes`` is reached
+    first. The byte count is the sum of the field lengths plus one separator
+    per field, i.e. the row's size on disk -- close enough to its size in
+    memory (a Polars string view is 16 bytes plus the text) to bound the chunk
+    to a predictable order of magnitude, and cheap to compute next to parsing
+    the row in the first place.
     """
     chunk = []
+    size = 0
     for row in reader:
         if len(row) < len(header):
             row.extend([""] * (len(header) - len(row)))
         elif len(row) > len(header):
             row = row[: len(header)]
         chunk.append(row)
-        if len(chunk) >= chunk_rows:
+        size += sum(map(len, row)) + len(row)
+        if len(chunk) >= chunk_rows or (chunk_bytes and size >= chunk_bytes):
             yield pl.DataFrame(chunk, schema=header, orient="row")
             chunk = []
+            size = 0
     if chunk:
         yield pl.DataFrame(chunk, schema=header, orient="row")
 
@@ -197,20 +274,27 @@ def _fill_empty_strings(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 
-def _csv_frames(stream, separator: str, chunk_rows: int):
+def _csv_frames(stream, separator: str, chunk_rows: int, chunk_bytes: int = 0):
     """Read one CSV header and return ``(header, chunk iterator)``.
 
     ``stream`` is any text iterator: a file opened with ``newline=""`` or an
     ``io.StringIO``. ``csv.reader`` resolves quote-aware records from it,
     including newlines embedded in a quoted field, so the caller only has to
     consume bounded chunks.
+
+    ``chunk_bytes`` bounds a chunk by the text it holds rather than by its row
+    count. A row count alone says nothing about memory when rows differ in
+    width by two orders of magnitude: 200k rows of a narrow feed is a few MB,
+    the same 200k rows of a catalogue with multi-KB HTML descriptions is
+    several GB. ``0`` disables the byte bound, which is what the in-memory
+    path wants -- it is building exactly one frame and the row cap is enough.
     """
     reader = csv.reader(stream, delimiter=separator)
     try:
         header = _dedupe_headers(next(reader))
     except StopIteration:
         raise ValueError("CSV is empty") from None
-    return header, _parse_rows_in_chunks(reader, header, chunk_rows)
+    return header, _parse_rows_in_chunks(reader, header, chunk_rows, chunk_bytes)
 
 
 def _empty_frame(header: list) -> pl.DataFrame:
@@ -243,6 +327,26 @@ def _record_from_element(item) -> dict:
     return record
 
 
+def _record_keys(item) -> list:
+    """The field names :func:`_record_from_element` would produce.
+
+    Same names, same order, no values: the first pass over a staged XML file
+    exists only to learn the column set, and flattening every row into a dict
+    of stripped strings to throw the dict away doubles the cost of that pass.
+    Repeated names are left in place -- the caller de-duplicates in first-seen
+    order, which is the order ``dict`` insert would have produced anyway.
+    """
+    keys = []
+    for child in item:
+        child_tag = _clean_tag(child.tag)
+        if len(child):
+            keys.extend(f"{child_tag}_{_clean_tag(grand.tag)}" for grand in child)
+        else:
+            keys.append(child_tag)
+    keys.extend(f"@{_clean_tag(name)}" for name in item.attrib)
+    return keys
+
+
 def _element_records(root) -> list:
     """Flatten repeating child elements under ``root`` into record dicts."""
     items = []
@@ -258,7 +362,7 @@ def _element_records(root) -> list:
     return [_record_from_element(item) for item in items]
 
 
-def _iter_xml_records(stream):
+def _iter_xml_records(stream, keys_only: bool = False):
     """Yield record dicts from a binary XML stream, one element at a time.
 
     The in-memory parser decodes the whole file, builds a full element tree,
@@ -268,6 +372,10 @@ def _iter_xml_records(stream):
     clearing it behind itself, so the tree never grows past a few hundred
     elements.
 
+    ``keys_only`` yields the field-name list of each record instead of the
+    record itself. The staging pass that discovers columns does not need the
+    values, and skipping them halves its work.
+
     Layout detection mirrors :func:`_element_records`: the first element whose
     tag is one of ``_REPEATING_TAGS`` wins; failing that, direct children of
     the root are the rows. A document that mixes both shapes (a wrapper *and*
@@ -275,6 +383,7 @@ def _iter_xml_records(stream):
     so it raises :class:`_XmlFallback` and the caller uses the in-memory
     parser instead of guessing.
     """
+    flatten = _record_keys if keys_only else _record_from_element
     stack = []
     mode = None  # None until the layout is known, then "repeating" / "root"
     target_tag = None
@@ -293,7 +402,7 @@ def _iter_xml_records(stream):
 
         if mode == "repeating":
             if tag == target_tag:
-                yield _record_from_element(elem)
+                yield flatten(elem)
                 elem.clear()
                 since_clear += 1
                 if container is not None and since_clear >= _XML_CLEAR_EVERY:
@@ -306,7 +415,7 @@ def _iter_xml_records(stream):
 
         if mode == "root":
             if tag == target_tag:
-                yield _record_from_element(elem)
+                yield flatten(elem)
                 elem.clear()
                 since_clear += 1
                 if container is not None and since_clear >= _XML_CLEAR_EVERY:
@@ -317,14 +426,14 @@ def _iter_xml_records(stream):
         if tag in _REPEATING_TAGS:
             mode, target_tag, container = "repeating", tag, parent
             root_records = []
-            yield _record_from_element(elem)
+            yield flatten(elem)
             elem.clear()
         elif len(stack) == 1:
             # A direct child of the document root, with no repeating tag seen
             # anywhere yet. A leaf is a row; a wrapper is held back in case the
             # whole document turns out to be ``list(root)``.
             if len(elem):
-                root_records.append(_record_from_element(elem))
+                root_records.append(flatten(elem))
                 elem.clear()
             else:
                 if root_records:
@@ -333,7 +442,7 @@ def _iter_xml_records(stream):
                     # in-memory parser decide.
                     raise _XmlFallback("mixed root layout")
                 mode, target_tag, container = "root", tag, parent
-                yield _record_from_element(elem)
+                yield flatten(elem)
                 elem.clear()
 
     for record in root_records:
@@ -377,8 +486,7 @@ class FileReader:
 
     def _transcode_to_temp(self, file_path: Path, encoding: str) -> Path:
         """Stream-decode ``file_path`` into a temporary UTF-8 file."""
-        fd, tmp_name = tempfile.mkstemp(suffix=".csv", prefix="feed_transcoded_")
-        tmp_path = Path(tmp_name)
+        fd, tmp_path = make_file("feed_transcoded_", ".csv")
         try:
             with (
                 open(file_path, "rb") as src,
@@ -392,7 +500,7 @@ class FileReader:
                     dst.write(decoder.decode(chunk))
                 dst.write(decoder.decode(b"", final=True))
         except Exception:
-            tmp_path.unlink(missing_ok=True)
+            discard(tmp_path)
             raise
         return tmp_path
 
@@ -472,7 +580,7 @@ class FileReader:
         try:
             return pl.read_csv(str(tmp_path), **options)
         finally:
-            tmp_path.unlink(missing_ok=True)
+            discard(tmp_path)
 
     def _read_csv_lenient(
         self,
@@ -755,21 +863,11 @@ class FileReader:
     def should_stage(self, file_path) -> bool:
         """Whether this file is big enough that staging pays for itself.
 
-        Only CSV and XML can be staged; Excel and ZIP members are parsed into
-        a frame in one go by their libraries, so writing them out again would
-        add a copy without removing one.
+        A thin wrapper over :func:`read_tier`: one definition of the size
+        thresholds drives both the read path and the concurrency plan, so the
+        two can never disagree about which files are the expensive ones.
         """
-        path = Path(file_path)
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return False
-        suffix = path.suffix.lower()
-        if suffix == ".csv":
-            return size > _STAGE_THRESHOLD_BYTES
-        if suffix == ".xml":
-            return size > _XML_STAGE_THRESHOLD_BYTES
-        return False
+        return read_tier(file_path) != TIER_IN_MEMORY
 
     def open_source(self, file_path, filename=None, low_memory=None) -> ColumnSource:
         """Open a file as a column-addressable source.
@@ -794,17 +892,17 @@ class FileReader:
         if suffix not in {".csv", ".xml"}:
             return None
 
-        workdir = Path(tempfile.mkdtemp(prefix="feed_stage_"))
+        workdir = make_dir("feed_stage_")
         try:
             if suffix == ".csv":
                 parts = self._stage_csv(path, filename, workdir)
             else:
                 parts = self._stage_xml(path, filename, workdir)
             if not parts:
-                shutil.rmtree(workdir, ignore_errors=True)
+                discard(workdir)
                 return None
         except Exception:
-            shutil.rmtree(workdir, ignore_errors=True)
+            discard(workdir)
             raise
 
         self.logger.debug(
@@ -828,23 +926,205 @@ class FileReader:
             return [part]
 
         self.logger.debug(
-            "  Staging with the streaming reader (bounded memory)",
-            filename=filename,
+            "  Staging with the streaming parser", filename=filename
         )
         return self._stage_csv_stream(path, filename, workdir)
 
     def _stage_csv_stream(self, path: Path, filename: str, workdir: Path) -> list:
+        """Stage a large CSV with the cheapest parser that can read it.
+
+        Two implementations produce the same Parquet. The streaming engine is
+        two orders of magnitude faster and its buffers are bounded by the row
+        group size rather than by the file (1.4 GB on a 4.3 GB feed with
+        ``_STAGE_ROW_GROUP``); the stdlib chunk loop holds one byte-budgeted
+        chunk. The engine cannot represent every real-world feed -- an
+        unescaped quote is a parse error to it, where the stdlib reader
+        recovers a row -- so a failure hands the file to the chunk loop instead
+        of failing the pair.
+        """
+        if self._detect_encoding(path) in _UTF8_ENCODINGS:
+            parts = self._stage_csv_sink(path, filename, workdir)
+            if parts is not None:
+                return parts
+        return self._stage_csv_chunked(path, filename, workdir)
+
+    def _stage_csv_sink(self, path: Path, filename: str, workdir: Path):
+        """Stage through Polars' streaming engine; ``None`` if it refuses.
+
+        ``scan_csv().sink_parquet()`` decodes and writes in one pass and never
+        materialises the feed, which is what turns a 1 GB staging job from
+        ~90 s into ~2 s. ``maintain_order`` is explicit: alignment dedups by
+        first occurrence, so a reordered file would silently change which
+        duplicate row is compared.
+
+        ``row_group_size`` is the knob that decides how much the writer holds
+        before flushing, and by default it is a row count -- which means a feed
+        with multi-KB descriptions holds gigabytes. Measured on a 4.3 GB,
+        111-column catalogue feed: 100k rows per group peaked at 3.4 GB, 25k at
+        2.0 GB, 5k at 1.4 GB, and the 5k run was also the fastest (3.4 s vs
+        3.6 s) for 4% more Parquet. The same buffer is allocated even when the
+        file is eventually rejected, so a doomed attempt is expensive too.
+
+        How expensive: on the same 4.3 GB feed a *successful* sink peaks at
+        1.36 GB (0.31x the file), while the *rejected* one peaked at 4.8 GB
+        (1.1x). The reason is that the rejection does not short-circuit the
+        pipeline: the sink records the error, but the source keeps decoding and
+        the decoded batches stay resident until the plan is torn down, so the
+        attempt ends up materialising roughly the whole file. A 2.15 GB copy of
+        the same feed with the bad record moved to 4% still ran 2.12 s and
+        peaked at 2.5 GB -- as much as a clean file of that size, not a quarter
+        of it. Because teardown timing varies, the same input has measured
+        anywhere between 1.5 GB and 5.0 GB, and how much of the arena survives
+        the exception varies too (382 MB to 970 MB left behind). The cost is
+        therefore ~1.1-1.2x the file size rather than a constant, which is why
+        a 10 GB feed with a late defect can cost 10 GB.
+
+        Sampling cannot avoid it: the offending field occupies a few dozen
+        bytes, so any bounded head or window probe misses it (an 8 MB window
+        covers 0.1% of a 4.6 GB feed, and the defect here sat at 34%).
+        Serialising the two sides does not help either -- the attempt is a
+        per-file cost, not an additive one (measured 4.78 GB serial vs 4.88 GB
+        concurrent).
+
+        What does work is not letting it use this process's heap: from
+        ``_SINK_CHILD_MIN_BYTES`` up the attempt runs in a child with a Job
+        Object commit cap (``_stage_csv_sink_capped``), so the worst case is
+        chosen rather than observed. Below that size the file bounds the damage
+        on its own and the inline attempt is the cheaper answer.
+        """
+        separator = self._resolve_separator(path, "utf-8")
+        part = workdir / "part_00000.parquet"
+        cap = self._sink_cap_bytes(path.stat().st_size)
+        if cap is not None:
+            return self._stage_csv_sink_capped(
+                path, filename, part, separator, cap
+            )
+        return self._stage_csv_sink_inline(path, filename, part, separator)
+
+    @staticmethod
+    def _sink_cap_bytes(size: int):
+        """Commit cap for a capped attempt, or ``None`` to run it inline."""
+        if os.name != "nt":
+            return None
+        if os.environ.get(_SINK_CHILD_DISABLE_ENV):
+            return None
+        if size < _SINK_CHILD_MIN_BYTES:
+            return None
+        return max(_SINK_CHILD_CAP_MIN, int(size * _SINK_CHILD_CAP_RATIO))
+
+    def _stage_csv_sink_capped(
+        self, path: Path, filename: str, part: Path, separator: str, cap: int
+    ):
+        """Run the streaming attempt in a child process under a commit cap.
+
+        An exceeded cap normally ends in Polars aborting on a failed
+        allocation rather than raising, so the exit status -- not an exception
+        -- is the signal. Every failure mode (abort, refused file, child that
+        could not start, cap that could not be applied) returns ``None``, which
+        is the same answer the inline attempt gives when the engine refuses the
+        feed: the caller falls back to the chunked parser.
+        """
+        cap_mb = cap >> 20
+        cmd = [
+            sys.executable,
+            str(_SINK_CHILD_SCRIPT),
+            str(path),
+            str(part),
+            separator,
+            str(cap),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                # A GUI build has no console of its own; without this the child
+                # would flash one on every large staging job.
+                creationflags=(
+                    subprocess.CREATE_NO_WINDOW
+                    if os.name == "nt"
+                    else 0
+                ),
+            )
+        except OSError as e:
+            self.logger.debug(
+                f"  Could not start the staging child ({e}); using the "
+                "in-process attempt",
+                filename=filename,
+            )
+            return None
+
+        if proc.returncode == 0 and part.exists():
+            self.logger.debug(
+                f"  Staged with the streaming engine (cap {cap_mb} MB)",
+                filename=filename,
+            )
+            return [part]
+
+        if proc.returncode == _SINK_CHILD_EXIT_NO_CAP:
+            # The sandbox could not be applied, so the child never attempted
+            # anything. Retry inline rather than falling back to a 60 s parse.
+            self.logger.debug(
+                "  Staging child could not apply its memory cap; using the "
+                "in-process attempt",
+                filename=filename,
+            )
+            return self._stage_csv_sink_inline(
+                path, filename, part, separator
+            )
+
+        detail = (proc.stderr or "").strip().splitlines()
+        self.logger.debug(
+            f"  Streaming stage stopped at {cap_mb} MB "
+            f"(exit {proc.returncode}); using the chunked parser"
+            + (f" [{detail[-1][:120]}]" if detail else ""),
+            filename=filename,
+        )
+        part.unlink(missing_ok=True)
+        return None
+
+    def _stage_csv_sink_inline(
+        self, path: Path, filename: str, part: Path, separator: str
+    ):
+        """The uncapped attempt, shared by the small-file path and the retry."""
+        try:
+            pl.scan_csv(str(path), **self._csv_options(separator)).sink_parquet(
+                part, maintain_order=True, row_group_size=_STAGE_ROW_GROUP
+            )
+        except Exception as e:
+            # Includes unescaped quotes, ragged rows shorter than the header,
+            # and anything else the strict reader rejects but the stdlib one
+            # tolerates. The message is kept for the debug log; the caller
+            # retries, so this is not an error.
+            self.logger.debug(
+                f"  Streaming stage refused the file ({type(e).__name__}); "
+                "using the chunked parser",
+                filename=filename,
+            )
+            part.unlink(missing_ok=True)
+            return None
+        self.logger.debug("  Staged with the streaming engine", filename=filename)
+        return [part]
+
+    def _stage_csv_chunked(self, path: Path, filename: str, workdir: Path) -> list:
         """Stream-parse a CSV into Parquet parts without holding the file.
 
         Each chunk is parsed, written, and dropped, so the peak is one chunk
-        regardless of how large the input is. This is the path that makes a
-        multi-GiB feed comparable on a normal machine, at roughly 37s/GB.
+        regardless of how large the input is. This is the fallback for feeds
+        the streaming engine rejects, and the only path that can read a
+        non-UTF-8 file of this size. Cost scales with rows rather than bytes:
+        37 s/GB on narrow feeds, 13-15 s/GB on a 111-column one (55-65 s for
+        4.3 GB), where the 64 MB byte budget holds the peak at ~600 MB.
         """
         encoding = self._detect_encoding(path)
         separator = self._resolve_separator(path, encoding)
         parts = []
         with open(path, "r", encoding=encoding, errors="replace", newline="") as f:
-            header, frames = _csv_frames(f, separator, _STAGE_CHUNK_ROWS)
+            header, frames = _csv_frames(
+                f, separator, _STAGE_CHUNK_ROWS, _STAGE_CHUNK_BYTES
+            )
             for frame in frames:
                 part = workdir / f"part_{len(parts):05d}.parquet"
                 frame.write_parquet(part)
@@ -937,8 +1217,8 @@ class FileReader:
         """Column names in first-seen order, matching ``from_dicts``."""
         columns, seen = [], set()
         with open(path, "rb") as f:
-            for record in _iter_xml_records(f):
-                for key in record:
+            for keys in _iter_xml_records(f, keys_only=True):
+                for key in keys:
                     if key not in seen:
                         seen.add(key)
                         columns.append(key)
