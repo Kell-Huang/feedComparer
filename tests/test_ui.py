@@ -162,6 +162,420 @@ def test_results_panel_renders_all_tabs():
     assert panel.get_diff_paths(), "diff CSVs should be discoverable"
 
 
+def _site_row(left_url, right_url, pair_id="pair_0001"):
+    """A merged result dict with the fields the Files tab reads."""
+    return {
+        "status": "success",
+        "pair_id": pair_id,
+        "left_url": left_url,
+        "right_url": right_url,
+        "sku_col1": "sku",
+        "sku_col2": "sku",
+        "summary": {
+            "rows_file1": 2,
+            "rows_file2": 2,
+            "common_skus": 2,
+            "total_differences": 0,
+            "only_in_file1": 0,
+            "only_in_file2": 0,
+        },
+        "missing_columns": {},
+        "column_stats": {},
+    }
+
+
+def test_sites_column_names_the_two_sites_of_the_run():
+    """Feed URLs carry channel ids and tenant tokens, never a site name."""
+    from ui.results_panel import _site_pair
+
+    # The shared project is not what is being compared; the sites are.
+    assert (
+        _site_pair(
+            {"site1_label": "Proj A / vidaXL NL", "site2_label": "Proj A / Amazon NL"}
+        )
+        == "vidaXL NL ↔ Amazon NL"
+    )
+
+    # Different projects: both prefixes stay, they are part of the identity.
+    assert (
+        _site_pair(
+            {"site1_label": "Proj A / vidaXL NL", "site2_label": "Proj B / Amazon NL"}
+        )
+        == "Proj A / vidaXL NL ↔ Proj B / Amazon NL"
+    )
+
+    # Nothing to compare: one side unnamed, or both naming the same site.
+    assert _site_pair({"site1_label": "", "site2_label": "Amazon NL"}) == ""
+    assert _site_pair({"site1_label": "Amazon NL"}) == ""
+    assert (
+        _site_pair(
+            {"site1_label": "Proj A / vidaXL NL", "site2_label": "Proj A / vidaXL NL"}
+        )
+        == ""
+    )
+
+    # A site whose own name contains the separator is not mangled when the
+    # other side carries no project prefix to share.
+    assert _site_pair({"site1_label": "A / B", "site2_label": "C"}) == "A / B ↔ C"
+
+
+def test_files_caption_names_the_two_sides_once_instead_of_a_column():
+    """A per-row repeated site name was costing the File column 230px."""
+    from ui.results_panel import ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+
+    files = {
+        "#1 · vidaXL_NL_Lingow.csv ↔ AMAZON_NL_PRODUCT_802253.csv": _site_row(
+            "https://transport.productsup.io/cf7871c3eb59dc3fd0e5/channel/404002/"
+            "vidaXL_NL_Lingow.csv",
+            "https://transport.productsup.io/0e8ae4657f5c4baf8c10/channel/802253/"
+            "AMAZON_NL_PRODUCT_802253.csv",
+        )
+    }
+
+    panel.render(
+        {
+            "files": files,
+            "overall": {},
+            "source": "api",
+            "site1_label": "Proj A / vidaXL NL",
+            "site2_label": "Proj A / Amazon NL",
+        }
+    )
+    headers = [panel.file_table.horizontalHeaderItem(c).text() for c in range(10)]
+    assert "Sites" not in headers, headers
+    assert panel.file_table.columnCount() == 10
+    assert panel.files_caption.text() == "vidaXL NL ↔ Amazon NL"
+    # Full labels and both URLs live on the caption, which is one line.
+    tooltip = panel.files_caption.toolTip()
+    assert "Proj A / vidaXL NL" in tooltip, tooltip
+    assert "404002/vidaXL_NL_Lingow.csv" in tooltip, tooltip
+    assert panel.files_caption_hint.text() == "Hover a File cell for both URLs"
+    # The File cell carries the URLs too: no column owns them any more.
+    assert "802253/AMAZON_NL_PRODUCT_802253.csv" in panel.file_table.item(
+        0, 0
+    ).toolTip()
+
+    # File mode: the two sides are folders, and that is what the caption says.
+    panel.render(
+        {
+            "files": files,
+            "overall": {},
+            "source": "file",
+            "site1_label": "2026-12-01",
+            "site2_label": "2026-12-08",
+        }
+    )
+    assert panel.files_caption.text() == "2026-12-01 ↔ 2026-12-08"
+
+    # One site on both sides: a phrase, not a one-sided pair.
+    panel.render(
+        {
+            "files": files,
+            "overall": {},
+            "source": "api",
+            "site1_label": "Proj A / vidaXL NL",
+            "site2_label": "Proj A / vidaXL NL",
+        }
+    )
+    assert panel.files_caption.text() == "Proj A / vidaXL NL on both sides"
+
+    # And a later run must replace the caption (stale state).
+    panel.render(
+        {
+            "files": files,
+            "overall": {},
+            "source": "api",
+            "site1_label": "Proj A / vidaXL NL",
+            "site2_label": "Proj A / Amazon NL",
+        }
+    )
+    assert panel.files_caption.text() == "vidaXL NL ↔ Amazon NL"
+    panel.deleteLater()
+
+
+def test_files_caption_elides_a_very_long_pair_without_widening_the_panel():
+    """A QLabel does not elide by itself; a 120-character pair would set the width."""
+    from ui.results_panel import MAX_CAPTION_CHARS, ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+    left = "Distribution Project Northern Europe / vidaXL Netherlands"
+    right = "Distribution Project Southern Europe / Amazon Netherlands"
+    panel.render(
+        {
+            "files": {
+                "#1 · a.csv ↔ b.csv": _site_row("https://x/a.csv", "https://x/b.csv")
+            },
+            "overall": {},
+            "source": "api",
+            "site1_label": left,
+            "site2_label": right,
+        }
+    )
+    caption = panel.files_caption.text()
+    assert len(caption) <= MAX_CAPTION_CHARS, caption
+    assert caption.endswith("…"), caption
+    # Nothing is lost: both full labels are one hover away.
+    assert left in panel.files_caption.toolTip()
+    assert right in panel.files_caption.toolTip()
+    panel.deleteLater()
+
+
+def test_files_caption_hint_does_not_promise_urls_a_local_run_never_had():
+    """Local folders carry no URLs; the hint must state what is behind it."""
+    from ui.results_panel import ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+
+    row = _site_row("", "")
+    panel.render(
+        {
+            "files": {"#1 · feed_main.csv ↔ feed_main.csv": row},
+            "overall": {},
+            "source": "file",
+            "site1_label": "2026-12-01",
+            "site2_label": "2026-12-08",
+        }
+    )
+    assert panel.files_caption_hint.text() == "Hover a File cell for the full name"
+    # The File cell tooltip still explains the row, just without links.
+    assert panel.file_table.item(0, 0).toolTip().startswith("#1 · ")
+
+    # Nothing rendered: an instruction over an empty table is noise.
+    panel.render({"files": {}, "overall": {}, "source": "file"})
+    assert panel.files_caption_hint.text() == ""
+    panel.deleteLater()
+
+
+def test_files_caption_says_manual_and_keeps_urls_on_the_file_cell():
+    """Manual runs know their own URLs; the width is better spent on names."""
+    from ui.results_panel import ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+
+    pair = _site_row(
+        "https://transport.productsup.io/cf7871c3eb59dc3fd0e5/channel/404002/"
+        "vidaXL_NL_Lingow.csv",
+        "https://transport.productsup.io/0e8ae4657f5c4baf8c10/channel/802253/"
+        "AMAZON_NL_PRODUCT_802253.csv",
+    )
+    files = {"#1 · vidaXL_NL_Lingow.csv ↔ AMAZON_NL_PRODUCT_802253.csv": pair}
+
+    # Manual labels are placeholders ("Manual Site 1"), so they are never
+    # printed -- the caption says where the real provenance lives instead.
+    panel.render(
+        {
+            "files": files,
+            "overall": {},
+            "source": "manual",
+            "site1_label": "Manual Site 1",
+            "site2_label": "Manual Site 2",
+        }
+    )
+    assert panel.files_caption.text().startswith("Manual URLs")
+    assert "Manual Site" not in panel.files_caption.toolTip()
+    # Provenance is not lost: the File cell carries both URLs.
+    tooltip = panel.file_table.item(0, 0).toolTip()
+    assert "404002/vidaXL_NL_Lingow.csv" in tooltip, tooltip
+    assert "802253/AMAZON_NL_PRODUCT_802253.csv" in tooltip, tooltip
+    assert tooltip.splitlines()[0].startswith("#1 · "), tooltip
+    panel.deleteLater()
+
+
+def test_files_status_is_a_pill_and_failed_rows_show_placeholders():
+    """A failed row is not a row of zeros, and its error is not the loudest text."""
+    from PySide6.QtCore import Qt
+
+    from ui.results_panel import ERROR_COLUMN_WIDTH, ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+
+    long_error = (
+        "HTTP 404 for https://transport.productsup.io/0e8ae4657f5c4baf8c10/channel/"
+        "802253/AMAZON_NL_OUTDOOR.csv"
+    )
+    files = {
+        "#1 · a.csv ↔ b.csv": _site_row("https://x/a.csv", "https://x/b.csv"),
+        "#2 · c.csv ↔ d.csv": {
+            "status": "download_failed",
+            "pair_id": "pair_0002",
+            "error": long_error,
+        },
+    }
+    panel.render({"files": files, "overall": {}, "source": "api"})
+
+    compared = panel.file_table.item(0, 1)
+    assert compared.text() == "Compared"
+    assert compared.data(Qt.UserRole)[0] == "Compared"
+    assert compared.textAlignment() & Qt.AlignHCenter
+
+    failed = panel.file_table.item(1, 1)
+    assert failed.text() == "Download Failed"
+    assert failed.data(Qt.UserRole)[0] == "Download Failed"
+    assert failed.toolTip() == long_error
+
+    # Zero differences is the good outcome: muted, not black or red.
+    assert panel.file_table.item(0, 6).text() == "0"
+    assert panel.file_table.item(0, 6).foreground().color().name() == "#667085"
+
+    # A failed row never produced numbers; a dash says so in every slot.
+    for column in range(3, 10):
+        item = panel.file_table.item(1, column)
+        assert item.text() == "—", (column, item.text())
+        assert item.foreground().color().name() == "#667085", column
+
+    # The error keeps its full text for the tooltip and the model; the column
+    # is bounded and Qt elides the paint.
+    err_item = panel.file_table.item(1, 2)
+    assert err_item.text() == long_error
+    assert err_item.toolTip() == long_error
+    assert err_item.foreground().color().name() == "#667085"
+    assert panel.file_table.columnWidth(2) == ERROR_COLUMN_WIDTH
+    panel.deleteLater()
+
+
+def test_files_numbers_are_tabular_and_headers_are_short_with_full_tooltips():
+    """Proportional digits cannot align by comma group; long headers cost width."""
+    from ui.results_panel import ResultsPanel
+
+    _app()
+    panel = ResultsPanel()
+
+    result = _site_row("https://x/a.csv", "https://x/b.csv")
+    result["summary"].update(
+        rows_file1=429441,
+        rows_file2=429439,
+        common_skus=429340,
+        total_differences=1187,
+        only_in_file1=99,
+        only_in_file2=97,
+    )
+    panel.render(
+        {"files": {"#1 · a.csv ↔ b.csv": result}, "overall": {}, "source": "api"}
+    )
+
+    headers = [panel.file_table.horizontalHeaderItem(c) for c in range(10)]
+    assert [header.text() for header in headers[2:]] == [
+        "SKU / Error",
+        "Baseline Rows",
+        "Comparison Rows",
+        "Common",
+        "Differences",
+        "Only Baseline",
+        "Only Comparison",
+        "Missing",
+    ], [header.text() for header in headers]
+    # The words dropped from the header stay on its tooltip.
+    assert "but not in the comparison" in headers[7].toolTip()
+    assert "but not in the baseline" in headers[8].toolTip()
+
+    # Every numeric cell (and the dash placeholders) carries the tabular face.
+    from PySide6.QtGui import QFont
+
+    tabular = QFont.Tag("tnum")
+    for column in range(3, 10):
+        font = panel.file_table.item(0, column).font()
+        assert font.isFeatureSet(tabular), column
+        assert font.family(), column
+    # The bold difference figure keeps both the face and the feature.
+    diff_font = panel.file_table.item(0, 6).font()
+    assert diff_font.bold()
+    assert diff_font.isFeatureSet(tabular)
+    panel.deleteLater()
+
+
+def test_files_table_keeps_the_file_column_readable():
+    """File is the row's identity; it must not collapse to an elided stub."""
+    from ui.results_panel import ResultsPanel
+
+    app = _app()
+    panel = ResultsPanel()
+    panel.resize(980, 420)
+    panel.show()
+    app.processEvents()
+
+    files = {
+        f"#1 · vidaXL_NL_Lingow_{i}.csv ↔ AMAZON_NL_PRODUCT_802253.csv": _site_row(
+            "https://transport.productsup.io/cf7871/channel/404002/a.csv",
+            "https://transport.productsup.io/0e8ae4/channel/802253/b.csv",
+        )
+        for i in range(3)
+    }
+    panel.render({"files": files, "overall": {}, "source": "api"})
+    app.processEvents()
+
+    assert panel.file_table.columnWidth(0) >= 320
+    panel.close()
+    panel.deleteLater()
+
+
+def test_files_hover_tints_the_whole_row_including_the_status_cell():
+    """A row, not a cell, is what the eye reads across ten columns.
+
+    Two silent failures are covered here: painting the row through the items'
+    background role reaches nothing (the stylesheet's ``QTableWidget::item``
+    rule owns the panel), and the pill delegate used to skip the cell
+    background entirely, which left the status column as a hole in a tinted
+    row.
+    """
+    from ui.results_panel import ResultsPanel
+
+    app = _app()
+    panel = ResultsPanel()
+    panel.resize(1200, 360)
+    panel.show()
+    panel.render(_results())
+    app.processEvents()
+    panel.tabs.setCurrentIndex(4)
+    app.processEvents()
+
+    table = panel.file_table
+    assert table.rowCount() >= 3
+    header = table.horizontalHeader()
+
+    def sample(image, row, column):
+        """A pixel inside the row, to the left of any right-aligned number."""
+        rect = table.visualRect(table.model().index(row, 0))
+        scale = image.width() / max(table.width(), 1)
+        x = header.sectionViewportPosition(column) + 3
+        y = header.height() + rect.center().y()
+        return image.pixelColor(int(x * scale), int(y * scale)).name()
+
+    plain = table.grab().toImage()
+    table.set_hover_row(1)
+    app.processEvents()
+    hovered = table.grab().toImage()
+    # The pill column is the one the delegate paints; the others prove the
+    # tint spans the row rather than stopping at the first numeric cell.
+    for column in (1, 3, 6):
+        assert sample(hovered, 1, column) != sample(plain, 1, column), column
+    # Untouched neighbours keep their own banding.
+    assert sample(hovered, 0, 3) == sample(plain, 0, 3)
+    assert sample(hovered, 2, 3) == sample(plain, 2, 3)
+
+    table.set_hover_row(-1)
+    app.processEvents()
+    cleared = table.grab().toImage()
+    assert sample(cleared, 1, 3) == sample(plain, 1, 3)
+    # Out-of-range requests clear instead of sticking to the last row.
+    table.set_hover_row(99)
+    assert table.hover_row() == -1
+
+    # A new run must not inherit the pointer's row.
+    table.set_hover_row(1)
+    panel.render(_results())
+    assert table.hover_row() == -1
+
+    panel.close()
+    panel.deleteLater()
+
+
 def test_results_panel_handles_empty_results():
     from ui.results_panel import ResultsPanel
 
@@ -180,9 +594,14 @@ def test_results_panel_handles_empty_results():
     assert panel.column_table.rowCount() == 1  # single message row
     assert panel.file_table.rowCount() == 1
     assert panel.diff_table.rowCount() == 1
+    assert panel.files_caption.text() == "—"
     # Re-rendering real data must clear the spans from the empty state.
     panel.render(_results())
     assert panel.file_table.rowCount() > 1
+    # `clear()` resets the caption too, or the next run inherits the old pair.
+    panel.clear()
+    assert panel.files_caption.text() == ""
+    assert panel.files_caption.toolTip() == ""
 
 
 def test_results_panel_show_render_error_exists():
@@ -1517,6 +1936,60 @@ def test_merge_results_keys_by_label_and_keeps_filenames_intact():
     logs = merged["debug_logs"]
     assert logs[0]["file"] == "#2 · feed.csv ↔ feed.csv", logs[0]
     assert logs[1]["file"] == "SYSTEM", logs[1]
+
+
+def test_merge_results_is_idempotent_and_leaves_the_payload_alone():
+    """``Files.csv`` must not change if the same payload is merged twice.
+
+    The merge used to write its relabelled map back into the validator payload
+    (``validator_results["files"] = merged_files``). A second merge then saw
+    label keys instead of staged filenames, matched nothing, and exported the
+    label as ``Pair_ID`` with no URLs -- a silently different ``Files.csv``.
+    """
+    from ui.workers import DownloadAndCompareWorker
+
+    session = _fake_session(3)
+    validator_results = {
+        "files": {
+            f"pair_{n:04d}.csv": {"status": "success", "summary": {},
+                                  "column_stats": {}}
+            for n in range(1, 4)
+        },
+        "overall": {"failed": 0},
+        "debug_logs": [],
+    }
+
+    worker = DownloadAndCompareWorker.__new__(DownloadAndCompareWorker)
+    first = worker._merge_results(validator_results, session)
+
+    # The payload is an input: its keys still name the staged files.
+    assert list(validator_results["files"]) == [
+        "pair_0001.csv",
+        "pair_0002.csv",
+        "pair_0003.csv",
+    ], validator_results["files"]
+
+    def rows(merged):
+        return [
+            (key, r["pair_id"], r["file"], r.get("left_url"), r.get("right_url"))
+            for key, r in merged["files"].items()
+        ]
+
+    second = worker._merge_results(validator_results, session)
+    assert rows(second) == rows(first)
+    assert [r["pair_id"] for _, r in second["files"].items()] == [
+        "pair_0001",
+        "pair_0002",
+        "pair_0003",
+    ]
+    assert all(
+        r["left_url"].startswith("https://site") for _, r in second["files"].items()
+    )
+
+    # The fallback also holds when a *merged* payload comes back around: its
+    # keys are labels, and the id on the row is what recovers the pair.
+    again = worker._merge_results(first, session)
+    assert rows(again) == rows(first)
 
 
 def test_report_exports_column_structure_as_one_file():

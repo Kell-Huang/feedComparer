@@ -434,6 +434,11 @@ class DownloadAndCompareWorker(QThread):
         Conflicts on label are still disambiguated rather than overwritten, as
         a guard for ids that cannot be parsed into an ordinal.
 
+        The payload is an input, not scratch space: the relabelled map is
+        returned in a copy and the caller's ``files`` dict keeps its staged
+        filenames, so merging the same payload twice gives the same answer.
+        (Debug log entries are relabelled in place, which is idempotent.)
+
         Overall counters:
           - failed            : validation failures only (matches errors list)
           - validation_failed : explicit alias of failed
@@ -443,15 +448,29 @@ class DownloadAndCompareWorker(QThread):
         # Keyed by the staged filename, which is the key the validator reports
         # back. Both sides of a pair share it, so the left path name stands for
         # the pair; the label is read off the same ``DownloadPair``.
-        filename_to_info = {}
+        by_filename = {}
+        by_pair_id = {}
         for result in session.successful:
             pair = result.pair
-            filename_to_info[result.left_path.name] = (pair, pair.label)
+            by_filename[result.left_path.name] = pair
+            by_pair_id[pair.pair_id] = pair
 
         merged_files = {}
-        for filename, result in validator_results.get("files", {}).items():
-            pair, label = filename_to_info.get(filename, (None, filename))
-            pair_id = pair.pair_id if pair is not None else filename
+        for source_key, result in validator_results.get("files", {}).items():
+            # A fresh payload is keyed by staged filename.  A payload that has
+            # already been merged is keyed by label instead, so the row's own
+            # ``pair_id`` is consulted as well: matching only on the filename
+            # degraded ``Pair_ID`` to the label and dropped the URLs, which is
+            # how a second merge produced a different ``Files.csv``.
+            pair = by_filename.get(source_key) or by_pair_id.get(
+                str(result.get("pair_id") or "")
+            )
+            label = pair.label if pair is not None else source_key
+            pair_id = (
+                pair.pair_id
+                if pair is not None
+                else str(result.get("pair_id") or source_key)
+            )
             key = self._dedup_key(merged_files, label, pair_id)
             result["file"] = label
             result["pair_id"] = pair_id
@@ -503,9 +522,13 @@ class DownloadAndCompareWorker(QThread):
         overall["download_failed"] = download_failed
         overall["total_failed"] = validation_failed + download_failed
 
-        validator_results["files"] = merged_files
-        validator_results["overall"] = overall
-        return validator_results
+        # A copy, not ``validator_results["files"] = merged_files``: the
+        # payload is an input, and overwriting its keys meant a second merge
+        # could no longer recognise the filenames it was given.
+        merged = dict(validator_results)
+        merged["files"] = merged_files
+        merged["overall"] = overall
+        return merged
 
     @staticmethod
     def _relabel_logs(validator_results: dict, session: DownloadSession) -> None:

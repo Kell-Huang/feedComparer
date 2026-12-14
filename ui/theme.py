@@ -32,14 +32,21 @@ SUCCESS = "#0f7b3f"
 WARNING = "#b54708"
 DANGER = "#b42318"
 
+# Soft pill backgrounds paired with the strong foregrounds above. Kept here
+# so every badge in the app paints the same green/amber/red tint instead of
+# repeating hex values per table.
+PILL_SUCCESS = "#e7f6ec"
+PILL_WARNING = "#fef3e6"
+PILL_DANGER = "#fee4e2"
+
 
 # Status -> (label, soft background, strong foreground) for table badges.
 STATUS_STYLES = {
-    "PERFECT": ("Perfect", "#e7f6ec", SUCCESS),
+    "PERFECT": ("Perfect", PILL_SUCCESS, SUCCESS),
     "GOOD": ("Good", "#e8f7f1", "#0f766e"),
-    "FAIR": ("Fair", "#fef3e6", WARNING),
+    "FAIR": ("Fair", PILL_WARNING, WARNING),
     "POOR": ("Poor", "#fdeceb", "#c4320a"),
-    "BAD": ("Bad", "#fee4e2", DANGER),
+    "BAD": ("Bad", PILL_DANGER, DANGER),
 }
 
 

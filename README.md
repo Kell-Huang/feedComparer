@@ -113,7 +113,7 @@ label:
 |---|---|
 | Pairing map / table | `1 · feed.csv` per node, and `feed.csv · eu.example.com` in the table |
 | Results `File` column | `#1 · feed.csv ↔ feed.csv` — the ordinal first |
-| Results `Sites` column | `eu.example.com ↔ us.example.com` (hidden for local folders) |
+| Results `Sites` strip | `vidaXL NL ↔ Amazon NL` — the two sites (API) or folders (File mode), shown once above the Files table; manual URLs say so there |
 | Debug log column | `#1 · feed.csv ↔ feed.csv`, not `pair_0001.csv` |
 | Report | the same labels in `Files.csv`, `Column_Structure.csv`, `Debug_Log.csv` |
 | Report file names | `diff_feed_feed_pair_0001.csv`, `only_baseline_feed_feed_pair_0001.csv` |

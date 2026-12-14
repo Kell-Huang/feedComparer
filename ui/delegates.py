@@ -2,7 +2,12 @@
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
-from PySide6.QtWidgets import QStyledItemDelegate
+from PySide6.QtWidgets import (
+    QApplication,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+)
 
 
 class BadgeDelegate(QStyledItemDelegate):
@@ -23,6 +28,18 @@ class BadgeDelegate(QStyledItemDelegate):
         if not payload:
             super().paint(painter, option, index)
             return
+
+        # Paint the cell panel (banding, hover tint, selection) with the text
+        # suppressed before the pill. Skipping the base delegate left this
+        # column as the one cell that ignored the row background -- a hole in
+        # a tinted row.
+        panel = QStyleOptionViewItem(option)
+        self.initStyleOption(panel, index)
+        panel.text = ""
+        style = panel.widget.style() if panel.widget else QApplication.style()
+        style.drawControl(
+            QStyle.ControlElement.CE_ItemViewItem, panel, painter, panel.widget
+        )
 
         label, background, foreground = payload
         painter.save()

@@ -613,6 +613,30 @@ QLabel#scopeCaption {
     font-size: 12px;
 }
 
+/* One-line provenance strip above the Files table. It replaced a Sites
+   column whose value was identical in every row and cost the File column
+   the width it needed to name each pair. */
+#FilesCaptionBar {
+    background-color: #fbfcfd;
+    border-bottom: 1px solid #e4e7ec;
+}
+
+QLabel#filesCaptionLabel {
+    color: #667085;
+    font-size: 12px;
+}
+
+QLabel#filesCaptionValue {
+    color: #1f2937;
+    font-size: 12px;
+    font-weight: bold;
+}
+
+QLabel#filesCaptionHint {
+    color: #98a2b3;
+    font-size: 12px;
+}
+
 /* One-line recap of the Settings tab, sitting next to the Edit shortcut.
    Muted so it never competes with the primary action on the same row. */
 QLabel#ConfigSummary {
